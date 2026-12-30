@@ -169,7 +169,7 @@ The AI service reports one of these results for each photo:
 
 The confidence threshold and temperature are read from the ONNX metadata written by the training notebook. Models without that metadata use a provisional, uncalibrated threshold of 0.60. The original 4-class model still works: `Diseased_or_Blight` and `Yellowing_or_Drying` are merged into `Unhealthy`.
 
-**Training and evaluation**: [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) compares the original model with three retrained ones on PlantVillage and on real photos, and measures CPU latency. Run it in Colab with a T4 GPU; the steps and dataset licences are at the top of the notebook.
+**Training and evaluation**: [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) compares the original model with three retrained ones on PlantVillage and on real photos, and measures CPU latency. Run it in Colab with a T4 GPU; the steps and dataset licences are at the top of the notebook. A formal run stops twice before training so that you can check the plant-free photos and the most similar photos across splits. To test the finished models on your own photos later, without training again, use [`ml/evaluate_my_photos.ipynb`](ml/evaluate_my_photos.ipynb).
 
 **Results pending.** No formal run has been completed yet.
 
@@ -199,7 +199,7 @@ Model files are ignored by Git, so a fresh clone does not contain them. Put both
 
 | File | How to get it |
 |---|---|
-| `ai-service/best.onnx` | Run [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) in Colab. A formal run saves it to `MyDrive/Plant_AIoT_Models/real_world_eval/run1/best.onnx` on your Google Drive; download it from there. The notebook also needs the original `best.pt` for its baseline, which is not in this repository; ask the project owner for it. |
+| `ai-service/best.onnx` | Run [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) in Colab. A formal run saves it to `MyDrive/Plant_AIoT_Models/real_world_eval/run2/best.onnx` on your Google Drive; download it from there. The notebook also needs the original `best.pt` for its baseline, which is not in this repository; ask the project owner for it. |
 | `ai-service/tabular_health_scorer.joblib` | Run `python ml/train_health_scorer.py` from the project root. It needs `numpy pandas scikit-learn xgboost joblib`. |
 
 Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, every health score is a fixed 3.5.
@@ -279,6 +279,7 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 │   └── package.json
 ├── ml/
 │   ├── plant_health_training.ipynb # Colab training & evaluation notebook
+│   ├── evaluate_my_photos.ipynb    # Test finished models on your own photos
 │   └── train_health_scorer.py    # Trains the XGBoost health scorer on synthetic data
 ├── .env.example                  # Example settings for Docker Compose (also in each service folder)
 ├── docker-compose.yml            # 8-container microservice orchestration file
