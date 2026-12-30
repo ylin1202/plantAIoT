@@ -175,27 +175,34 @@ The confidence threshold and temperature are read from the ONNX metadata written
 
 **Known limitation**: the original model was trained on PlantVillage, whose leaves are photographed on plain backgrounds. It can label real potted plants as `Background` with high confidence.
 
-**Model files** are kept on Google Drive and ignored by Git. Copy the exported `best.onnx` to `ai-service/best.onnx`.
-
 ### Physiological Data AI (XGBoost Regression Health Scoring Model)
 
-Built a multivariate health-scoring regression model based on plant physiology domain knowledge and sensor environmental data.
+Scores the growing environment from 1.0 to 5.0 using soil moisture, temperature and humidity.
 
-**Physiological prior modeling & label generation**
+> **The labels come from a hand-written scoring formula, not from measured plants.** The metrics below only show how closely XGBoost reproduces that formula. They say nothing about how well it predicts real plant health.
 
-* **Theoretical basis**: Referenced plant physiology (Taiz & Zeiger) for the optimal-temperature photosynthesis response curve, soil field capacity, and the suitable vapor pressure deficit (VPD) range.
-* **Optimal constants**: Defined the golden growth range for indoor foliage plants — soil moisture 55%, ambient temperature 24°C, relative humidity 65%.
-* **Heuristic scoring function**: Built 1,200 multivariate data points aligned with the ESP32 sensor range, mapped to a continuous 1.0–5.0 health score **using a hand-designed heuristic scoring function** (not measured plant outcomes), with injected Gaussian noise simulating sensor error (split 8:2 into a 960-sample training set and a 240-sample test set).
-* **Model architecture**: XGBoost Regressor, trained (not fine-tuned) on the synthetic labels above.
+**Why synthetic data**: The first version was trained on the Kaggle [Indoor Plant Health and Growth dataset](https://www.kaggle.com/datasets/souvikrana17/indoor-plant-health-and-growth-dataset) and reached a test R² of -0.05, no better than always predicting the average. It was replaced with synthetic data.
 
-**Test set performance** (on held-out synthetic data, same distribution as training):
+**How the labels are made**
+* **Assumed optimum** for indoor foliage plants: soil moisture 55%, temperature 24°C, relative humidity 65%.
+* **Formula**: `5.0 - 0.04 × |soil - 55| - 0.07 × |temp - 24| - 0.015 × |humidity - 65|`, plus Gaussian noise (σ = 0.08), limited to 1.0–5.0.
+* **Data**: 1,200 generated samples, split into 960 for training and 240 for testing.
+
+**Agreement with the formula** (240 held-out synthetic samples):
 * Coefficient of determination (R²): 0.968
 * Root Mean Squared Error (RMSE): 0.109
 * Mean Absolute Error (MAE): 0.086
 
-> **Note on interpretation**: Because both the training and test labels come from the same heuristic scoring function, these metrics show how well XGBoost reproduces that function — not how accurately it predicts real plant health outcomes. No ground-truth plant health data was collected.
+### Model files
 
-**Model persistence**: Exported both as a native JSON structure (`tabular_health_scorer.json`) and a serialized Joblib file (`tabular_health_scorer.joblib`), for fast loading and inference in microservices or edge nodes.
+Model files are ignored by Git, so a fresh clone does not contain them. Put both in `ai-service/` **before** building the Docker images, because the build copies them in.
+
+| File | How to get it |
+|---|---|
+| `ai-service/best.onnx` | Run [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) in Colab. A formal run saves it to `MyDrive/Plant_AIoT_Models/real_world_eval/run1/best.onnx` on your Google Drive; download it from there. The notebook also needs the original `best.pt` for its baseline, which is not in this repository; ask the project owner for it. |
+| `ai-service/tabular_health_scorer.joblib` | Run `python ml/train_health_scorer.py` from the project root. It needs `numpy pandas scikit-learn xgboost joblib`. |
+
+Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, every health score is a fixed 3.5.
 
 ## Core Engineering Highlights
 
@@ -236,8 +243,8 @@ Built a multivariate health-scoring regression model based on plant physiology d
 │   ├── main.py                   # FastAPI REST server & background worker thread
 │   ├── worker.py                 # Redis queue consumer & MinIO image processing
 │   ├── tests/                    # Unit tests for the inference engine
-│   ├── best.onnx                 # Photo model (not in Git; copy from Google Drive)
-│   ├── tabular_health_scorer.joblib # Health scoring model (not in Git)
+│   ├── best.onnx                 # Photo model (not in Git; see Model files)
+│   ├── tabular_health_scorer.joblib # Health scoring model (not in Git; see Model files)
 │   ├── Dockerfile                # AI microservice Docker build file
 │   └── requirements.txt          # Python dependencies
 ├── backend/                      # Node.js core backend
@@ -261,7 +268,7 @@ Built a multivariate health-scoring regression model based on plant physiology d
 │       ├── main.py               # Firmware main entry point
 │       ├── plant_node.py         # Sensor read loop, OLED, and hardware dry-run protection
 │       └── umqttsimple.py        # MicroPython lightweight MQTT client
-├── frontend/                     # React 18 + Vite frontend dashboard
+├── frontend/                     # React 19 + Vite frontend dashboard
 │   ├── src/
 │   │   ├── components/
 │   │   │   └── AiVisionGallery.jsx # MinIO image & AI diagnosis card gallery
@@ -271,7 +278,9 @@ Built a multivariate health-scoring regression model based on plant physiology d
 │   ├── Dockerfile                # Frontend Vite containerized build file
 │   └── package.json
 ├── ml/
-│   └── plant_health_training.ipynb # Colab training & evaluation notebook
+│   ├── plant_health_training.ipynb # Colab training & evaluation notebook
+│   └── train_health_scorer.py    # Trains the XGBoost health scorer on synthetic data
+├── .env.example                  # Example settings for Docker Compose (also in each service folder)
 ├── docker-compose.yml            # 8-container microservice orchestration file
 └── init.sql                      # TimescaleDB initialization DDL, continuous aggregates & retention policies
 ```
@@ -287,21 +296,34 @@ Built a multivariate health-scoring regression model based on plant physiology d
 | ai-api | aiot-ai-api | 8000:8000 | FastAPI image inference microservice |
 | ai-worker | aiot-ai-worker | (internal network) | Persistent Redis queue consumer worker |
 | backend | aiot-backend | 5002:5002 | Node.js backend API, Socket.IO & MQTT coordinator |
-| frontend | aiot-frontend | 5173:5173 | React 18 + Vite frontend monitoring dashboard |
+| frontend | aiot-frontend | 5173:5173 | React 19 + Vite frontend monitoring dashboard |
 
 ## Quickstart
 
-**Configure environment variables**
+**1. Add the model files**
 
-```
-cp ai-service/.env.example ai-service/.env
-cp backend/.env.example backend/.env
-cp frontend/.env.example frontend/.env
+Follow [Model files](#model-files).
+
+**2. Configure environment variables**
+
+Run from the project root. `-n` keeps any `.env` file you already have.
+
+```bash
+cp -n .env.example .env
+cp -n ai-service/.env.example ai-service/.env
+cp -n backend/.env.example backend/.env
+cp -n frontend/.env.example frontend/.env
 ```
 
-**Start all microservice containers**
+* **`.env`** (project root) sets the database, MinIO, EMQX and dashboard values for Docker Compose. Change the example passwords here. `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` must match `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD`.
+* **`ai-service/.env`** and **`backend/.env`**: to use Telegram, set the same `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in both. Leave them empty to turn it off.
+* **`frontend/.env`** is only used when running the frontend outside Docker.
 
-```
+The service `.env` files are copied into the Docker images, so rebuild after changing them and do not publish images that contain real tokens.
+
+**3. Start all microservice containers**
+
+```bash
 docker compose up -d --build
 ```
 
@@ -315,9 +337,12 @@ docker compose up -d --build
 
 ## Running the End-to-End Simulation Suite
 
-To ensure this project can complete full integration testing and acceptance without physical hardware, the project provides complete simulation scripts:
+To ensure this project can complete full integration testing and acceptance without physical hardware, the project provides complete simulation scripts. Start the containers first, then run these from the project root:
 
 ```
+# Install dependencies once
+npm install --prefix backend
+
 # Simulate sending real-time sensor telemetry data
 node backend/scripts/simulateDevice.js
 
