@@ -17,10 +17,6 @@ const { telemetryQueue, initTelemetryWorker } = require('./queue');
 // Import Telegram bot polling service
 const { initBotPolling } = require('./telegram');
 
-// Import shared watering executor (cooldown + dry-run safety), also used by
-// the sensor-threshold rule inside queue.js -> automationEngine.js
-const { attemptWatering } = require('./automationEngine');
-
 const app = express();
 
 // Standard CORS and JSON parsing
@@ -61,7 +57,7 @@ redisSub.subscribe('ai_diagnosis_channel', (err) => {
   }
 });
 
-redisSub.on('message', async (channel, message) => {
+redisSub.on('message', (channel, message) => {
   if (channel === 'ai_diagnosis_channel') {
     try {
       const diagnosisData = JSON.parse(message);
@@ -83,21 +79,6 @@ redisSub.on('message', async (channel, message) => {
 
       console.log('[Backend] AI diagnosis broadcasted to React clients:', formattedData.device_id);
       io.emit('ai_diagnosis_result', formattedData);
-
-      // AI-vision-triggered watering advisory: engine.py flags action_required
-      // when it sees leaf yellowing combined with low soil moisture. Route it
-      // through the SAME cooldown/dry-run-safety executor used by the
-      // sensor-threshold rule, so the two trigger sources cannot race each
-      // other or double-actuate the pump.
-      if (diagnosisData.action_required === 'PUMP_WATER') {
-        const waterLevel = diagnosisData.water_level;
-        if (waterLevel == null) {
-          console.warn('[AI Vision Trigger] Missing water_level in diagnosis payload; skipping automated watering for safety.');
-        } else {
-          console.log(`[AI Vision Trigger] engine.py flagged PUMP_WATER for ${diagnosisData.device_id}. Evaluating watering.`);
-          await attemptWatering(diagnosisData.device_id, waterLevel, mqttClient, dbPool, 'AI_VISION');
-        }
-      }
     } catch (err) {
       console.error('[Redis Sub] Failed to parse AI diagnosis payload:', err.message);
     }

@@ -1,10 +1,11 @@
+import ast
 import os
 import io
 import cv2
 import joblib
 import numpy as np
 import onnxruntime as ort
-from PIL import Image
+from PIL import Image, ImageOps
 
 class PlantAIEngine:
     """Multimodal dual-engine AI microservice.
@@ -13,13 +14,26 @@ class PlantAIEngine:
     and a trained XGBoost regressor for environmental telemetry health scoring.
     """
 
-    CLASS_NAMES = ['Background', 'Diseased_or_Blight', 'Healthy', 'Yellowing_or_Drying']
+    CLASS_NAMES = ['Background', 'Healthy', 'Unhealthy']
+
+    # The original 4-class model is still supported: its two symptom classes are
+    # merged into "Unhealthy" by summing their probabilities.
+    LEGACY_LABEL_MAP = {
+        'Diseased_or_Blight': 'Unhealthy',
+        'Yellowing_or_Drying': 'Unhealthy',
+    }
+
+    # Provisional, NOT calibrated. ml/plant_health_training.ipynb writes calibrated
+    # values into the ONNX metadata, which take precedence over these defaults.
+    DEFAULT_CONF_THRESHOLD = 0.60
+    DEFAULT_TEMPERATURE = 1.0
 
     def __init__(self, vision_model_path='best.onnx', tabular_model_path='tabular_health_scorer.joblib'):
         self.vision_model_path = vision_model_path
         self.tabular_model_path = tabular_model_path
 
         self.ort_session = self._load_onnx_model()
+        self._load_vision_config()
         self.xgb_model = self._load_xgb_model()
 
     def _load_onnx_model(self):
@@ -48,32 +62,64 @@ class PlantAIEngine:
             print(f"[PlantAIEngine] Failed to load XGBoost model: {e}")
             return None
 
-    def preprocess_image(self, image_source, target_size=(320, 320), use_imagenet_norm=False):
-        """Preprocess input images for YOLOv8 classification inference."""
+    def _load_vision_config(self):
+        """Read class names and calibration from ONNX metadata, with safe defaults."""
+        self.vision_labels = list(self.CLASS_NAMES)
+        self.conf_threshold = self.DEFAULT_CONF_THRESHOLD
+        self.temperature = self.DEFAULT_TEMPERATURE
+        if self.ort_session is None:
+            return
+
+        meta = self.ort_session.get_modelmeta().custom_metadata_map
+        if 'names' in meta:
+            names = ast.literal_eval(meta['names'])
+            self.vision_labels = [names[i] for i in sorted(names)]
+        unknown = {self.LEGACY_LABEL_MAP.get(n, n) for n in self.vision_labels} - set(self.CLASS_NAMES)
+        if unknown:
+            raise ValueError(f"Unsupported vision classes in ONNX metadata: {sorted(unknown)}")
+
+        calibrated = 'plant_conf_threshold' in meta and 'plant_temperature' in meta
+        if calibrated:
+            self.conf_threshold = float(meta['plant_conf_threshold'])
+            self.temperature = float(meta['plant_temperature'])
+        if not 0.0 <= self.conf_threshold <= 1.0 or self.temperature <= 0.0:
+            raise ValueError("Invalid vision calibration values in ONNX metadata")
+        source = 'calibrated' if calibrated else 'provisional, uncalibrated'
+        print(f"[PlantAIEngine] Vision confidence threshold: {self.conf_threshold} ({source})", flush=True)
+
+    @staticmethod
+    def preprocess_image(image_source, size=320):
+        """Match Ultralytics classification preprocessing used in validation.
+
+        Resize the shortest edge to `size` (keeping the aspect ratio), center crop
+        to a square, and scale RGB to [0, 1]. No mean/std normalization is applied.
+        """
         if isinstance(image_source, bytes):
-            img = Image.open(io.BytesIO(image_source)).convert('RGB')
+            img = Image.open(io.BytesIO(image_source))
         elif isinstance(image_source, str):
-            img = Image.open(image_source).convert('RGB')
+            img = Image.open(image_source)
         elif isinstance(image_source, np.ndarray):
-            if len(image_source.shape) == 3 and image_source.shape[-1] == 3:
+            if image_source.ndim == 3 and image_source.shape[-1] == 3:
                 image_source = cv2.cvtColor(image_source, cv2.COLOR_BGR2RGB)
             img = Image.fromarray(image_source)
         else:
-            img = Image.fromarray(np.uint8(image_source)).convert('RGB')
+            img = Image.fromarray(np.uint8(image_source))
 
-        # Resize to target input resolution (320x320)
-        img = img.resize(target_size, Image.BILINEAR)
-        img_data = np.array(img).astype(np.float32) / 255.0
+        # Training images are read by OpenCV, which applies EXIF orientation.
+        img = ImageOps.exif_transpose(img).convert('RGB')
 
-        # Optional ImageNet standard normalization (mean/std)
-        if use_imagenet_norm:
-            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-            std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-            img_data = (img_data - mean) / std
+        w, h = img.size
+        if w <= h:
+            new_w, new_h = size, int(size * h / w)
+        else:
+            new_w, new_h = int(size * w / h), size
+        img = img.resize((new_w, new_h), Image.BILINEAR)
+        left = int(round((new_w - size) / 2.0))
+        top = int(round((new_h - size) / 2.0))
+        img = img.crop((left, top, left + size, top + size))
 
-        # Transpose (H, W, C) -> (C, H, W) and expand batch dimension -> (1, C, H, W)
-        img_data = np.transpose(img_data, (2, 0, 1))
-        return np.expand_dims(img_data, axis=0).astype(np.float32)
+        data = np.asarray(img, dtype=np.float32) / 255.0
+        return np.ascontiguousarray(data.transpose(2, 0, 1)[None])
 
     @staticmethod
     def _softmax(x):
@@ -81,11 +127,29 @@ class PlantAIEngine:
         e_x = np.exp(x - np.max(x))
         return e_x / e_x.sum(axis=-1, keepdims=True)
 
+    def _class_probabilities(self, raw):
+        """Convert raw model output into calibrated probabilities over CLASS_NAMES."""
+        raw = np.asarray(raw, dtype=np.float64)
+        if raw.shape != (len(self.vision_labels),):
+            raise ValueError(f"Model output shape {raw.shape} does not match {self.vision_labels}")
+
+        # Ultralytics-exported classifiers output probabilities already; only apply
+        # softmax when the output is not a valid probability distribution.
+        is_prob = raw.min() >= 0.0 and abs(raw.sum() - 1.0) < 1e-3
+        probs = raw if is_prob else self._softmax(raw)
+
+        merged = np.zeros(len(self.CLASS_NAMES))
+        for name, p in zip(self.vision_labels, probs):
+            merged[self.CLASS_NAMES.index(self.LEGACY_LABEL_MAP.get(name, name))] += p
+
+        # Temperature scaling on log-probabilities (T=1 leaves them unchanged).
+        return self._softmax(np.log(np.clip(merged, 1e-12, 1.0)) / self.temperature)
+
     def _predict_vision(self, image_source):
         """Run YOLOv8-cls inference through ONNX Runtime.
 
-        Returns the top-1 class label. Falls back to "Unknown" when the
-        vision model is unavailable or inference fails.
+        Returns the top-1 class label, "Uncertain" when its confidence is below the
+        threshold, or "Unknown" when the model is unavailable or inference fails.
         """
         if self.ort_session is None:
             print("[PlantAIEngine Warning] ort_session is None; vision model not loaded.", flush=True)
@@ -94,22 +158,20 @@ class PlantAIEngine:
         try:
             x = self.preprocess_image(image_source)
             input_name = self.ort_session.get_inputs()[0].name
-            out = np.asarray(self.ort_session.run(None, {input_name: x})[0][0], dtype=np.float32)
-
-            # Ultralytics-exported classifiers usually output probabilities already;
-            # only apply softmax if the output does not already sum to ~1.
-            probs = out if abs(float(out.sum()) - 1.0) < 1e-3 else self._softmax(out)
+            probs = self._class_probabilities(self.ort_session.run(None, {input_name: x})[0][0])
 
             idx = int(np.argmax(probs))
-            label = self.CLASS_NAMES[idx]
-            print(f"[PlantAIEngine] Visual diagnosis: {label}", flush=True)
+            confidence = float(probs[idx])
+            label = self.CLASS_NAMES[idx] if confidence >= self.conf_threshold else "Uncertain"
+            print(f"[PlantAIEngine] Visual diagnosis: {label} "
+                  f"(top-1: {self.CLASS_NAMES[idx]}, confidence: {confidence:.3f})", flush=True)
             return label
         except Exception as e:
             print(f"[PlantAIEngine Exception] ONNX inference failed: {e}", flush=True)
             return "Unknown"
 
     def predict(self, image_source, soil=50.0, temp=25.0, hum=60.0):
-        """Execute multimodal inference and cross-domain decision matrix."""
+        """Run visual diagnosis and environmental health scoring."""
         
         # Visual diagnosis via YOLOv8-cls (ONNX Runtime)
         diagnosis_label = self._predict_vision(image_source)
@@ -128,12 +190,8 @@ class PlantAIEngine:
         else:
             print("[PlantAIEngine Warning] xgb_model is None. Ensure 'tabular_health_scorer.joblib' is present in the working directory.")
 
-        # Cross-domain decision matrix
-        action_required = "NORMAL"
-        if diagnosis_label == "Yellowing_or_Drying" and soil < 35.0:
-            action_required = "PUMP_WATER"
-        elif diagnosis_label == "Diseased_or_Blight":
-            action_required = "PEST_ALERT"
+        # A photo alone never triggers watering; soil moisture rules own the pump.
+        action_required = "INSPECT_PLANT" if diagnosis_label == "Unhealthy" else "NORMAL"
 
         return {
             "diagnosis": diagnosis_label,

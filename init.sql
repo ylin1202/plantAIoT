@@ -30,7 +30,7 @@ CREATE INDEX IF NOT EXISTS idx_sensor_telemetry_device_time
 CREATE TABLE IF NOT EXISTS actuation_logs (
     id              SERIAL PRIMARY KEY,
     device_id       VARCHAR(50) NOT NULL,
-    action_type     VARCHAR(50) NOT NULL, -- e.g., PUMP_WATER, AUTO_WATER, MANUAL_WATER
+    action_type     VARCHAR(50) NOT NULL, -- e.g., AUTO_RULE_WATER, MANUAL_WATER, TELEGRAM_WATER
     duration_sec    INT NOT NULL,
     status          VARCHAR(50) NOT NULL, -- e.g., SUCCESS, REJECTED_NO_WATER, FAILED
     created_at      TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP

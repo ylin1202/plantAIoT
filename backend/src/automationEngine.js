@@ -5,19 +5,25 @@ let lastAutoWaterTime = 0;
 const AUTO_WATER_COOLDOWN_MS = 5 * 60 * 1000;
 
 /**
+ * Watering executor. Applies the cooldown debounce and hardware dry-run
+ * safety interlock, then (if allowed) publishes the MQTT pump command, persists
+ * an actuation_logs row, and sends a Telegram notification.
+ *
+ * Only the soil-moisture rule below calls this. AI vision results never
+ * trigger the pump; they can only recommend INSPECT_PLANT.
  *
  * @param {string} device_id
  * @param {number} water_level - most recent water reservoir level (%)
  * @param {Object} mqttClient
  * @param {Object} dbPool
- * @param {string} triggerSource - 'AUTO_RULE' | 'AI_VISION' (used in logs/labels)
+ * @param {string} triggerSource - e.g. 'AUTO_RULE' (used in logs/labels)
  * @returns {Promise<{triggered: boolean, reason?: string}>}
  */
 async function attemptWatering(device_id, water_level, mqttClient, dbPool, triggerSource) {
   const tenant_id = 'demo_tenant';
   const now = Date.now();
 
-  // Cooldown debounce (shared across all trigger sources)
+  // Cooldown debounce
   if (now - lastAutoWaterTime < AUTO_WATER_COOLDOWN_MS) {
     console.log(`[Rule Engine] Cooldown active (source: ${triggerSource}). Skipping watering.`);
     return { triggered: false, reason: 'cooldown' };
@@ -96,5 +102,4 @@ async function processAutomationRules(telemetry, dbPool, mqttClient) {
 
 module.exports = {
   processAutomationRules,
-  attemptWatering,
 };

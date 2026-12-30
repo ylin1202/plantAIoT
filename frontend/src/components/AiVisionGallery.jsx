@@ -1,10 +1,26 @@
 import io from 'socket.io-client';
 import React, { useState, useEffect } from 'react';
-import { Camera, RefreshCw, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Camera, RefreshCw, CheckCircle2, AlertCircle, HelpCircle } from 'lucide-react';
 
 const SOCKET_SERVER_URL = import.meta.env.VITE_SOCKET_SERVER_URL || 'http://localhost:5002';
 const MINIO_ENDPOINT = import.meta.env.VITE_MINIO_ENDPOINT || 'http://localhost:9000';
 const BUCKET_NAME = 'plant-images';
+
+// Records saved by the previous 4-class model use the last two labels.
+const UNHEALTHY_LABELS = ['Unhealthy', 'Diseased_or_Blight', 'Yellowing_or_Drying'];
+
+const STATUS_STYLES = {
+  healthy: { bg: 'rgba(34, 197, 94, 0.15)', border: 'rgba(34, 197, 94, 0.4)', color: '#4ade80', Icon: CheckCircle2 },
+  unhealthy: { bg: 'rgba(239, 68, 68, 0.15)', border: 'rgba(239, 68, 68, 0.4)', color: '#fca5a5', Icon: AlertCircle },
+  // Uncertain, Unknown and Background: no diagnosis, so no alarm colour.
+  neutral: { bg: 'rgba(148, 163, 184, 0.15)', border: 'rgba(148, 163, 184, 0.4)', color: '#cbd5e1', Icon: HelpCircle },
+};
+
+const getStatusStyle = (diagnosis) => {
+  if (diagnosis === 'Healthy') return STATUS_STYLES.healthy;
+  if (UNHEALTHY_LABELS.includes(diagnosis)) return STATUS_STYLES.unhealthy;
+  return STATUS_STYLES.neutral;
+};
 
 export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
   const [records, setRecords] = useState([]);
@@ -131,8 +147,8 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
             const detections = parseDetections(item.detections);
             const mainDetection = detections[0] || {};
             
-            const diagResult = mainDetection.diagnosis || mainDetection.label || 'Healthy';
-            const isHealthy = diagResult === 'Healthy';
+            const diagResult = mainDetection.diagnosis || mainDetection.label || 'Unknown';
+            const { Icon: StatusIcon, ...statusStyle } = getStatusStyle(diagResult);
 
             return (
               <div key={idx} style={{ backgroundColor: '#0f172a', borderRadius: '10px', overflow: 'hidden', border: '1px solid #334155' }}>
@@ -176,22 +192,22 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: '4px',
-                        backgroundColor: isHealthy ? 'rgba(34, 197, 94, 0.15)' : 'rgba(239, 68, 68, 0.15)', 
-                        border: `1px solid ${isHealthy ? 'rgba(34, 197, 94, 0.4)' : 'rgba(239, 68, 68, 0.4)'}`,
-                        color: isHealthy ? '#4ade80' : '#fca5a5', 
+                        backgroundColor: statusStyle.bg,
+                        border: `1px solid ${statusStyle.border}`,
+                        color: statusStyle.color,
                         padding: '3px 8px', 
                         borderRadius: '6px', 
                         fontSize: '12px', 
                         fontWeight: '600' 
                       }}>
-                        {isHealthy ? <CheckCircle2 size={12} /> : <AlertCircle size={12} />}
+                        <StatusIcon size={12} />
                         {diagResult}
                       </span>
                     </div>
 
-                    {mainDetection.action_required && mainDetection.action_required !== 'NORMAL' && (
+                    {mainDetection.action_required === 'INSPECT_PLANT' && (
                       <div style={{ marginTop: '8px', fontSize: '12px', color: '#fbbf24', backgroundColor: 'rgba(251, 191, 36, 0.1)', padding: '4px 8px', borderRadius: '4px', border: '1px dashed rgba(251, 191, 36, 0.3)' }}>
-                        Recommended Action: <strong>{mainDetection.action_required}</strong>
+                        Recommended Action: <strong>Inspect plant</strong>
                       </div>
                     )}
                   </div>

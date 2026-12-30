@@ -2,3 +2,9 @@ node_modules/
 .env
 dist/
 .DS_Store
+
+# Model artifacts (stored on Google Drive, never committed)
+*.onnx
+*.pt
+*.joblib
+tabular_health_scorer.json
