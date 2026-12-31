@@ -261,7 +261,7 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 * **BullMQ traffic leveling (`queue.js`)**: High-frequency sensor telemetry reported via MQTT is enqueued into a Redis-backed BullMQ queue; by limiting worker concurrency (Concurrency: 5), traffic leveling smooths out batch writes into the TimescaleDB time-series database.
 * **Separate photo API and worker (`main.py`, `worker.py`)**: `ai-api` only answers `/api/v1/predict`. `ai-worker` is the only reader of the photo queue, a plain Redis list (`bull:aiVisionQueue:wait`, not a BullMQ-managed queue).
 * **No lost photo tasks (`worker.py`)**: `BLMOVE` keeps a task in `ai:vision:processing` until it is finished, and a restarted worker takes unfinished tasks back. A task is tried up to 3 times and then moved to `ai:vision:dead`, with the reason in `ai:vision:dead:reasons`. After a crash a task can run twice, so a Telegram message may be repeated. Run only one `ai-worker`.
-* **Telegram bidirectional interaction gateway (`telegram.js`)**: Polls `getUpdates` every 2 seconds to receive `/status`, `/water`, `/photo` remote control commands, and automatically dispatches image/text alert notifications when sensor data is abnormal or an AI visual diagnosis completes.
+* **Telegram bidirectional interaction gateway (`telegram.js`)**: Polls `getUpdates` every 2 seconds to receive `/status`, `/water`, `/photo` remote control commands (only from the chat in `TELEGRAM_CHAT_ID`; other messages are ignored and logged), and automatically dispatches image/text alert notifications when sensor data is abnormal or an AI visual diagnosis completes.
 
 ### TimescaleDB Time-Series Architecture
 
@@ -271,7 +271,7 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 
 ### Full-Stack Real-Time Streaming Dashboard
 
-* **Socket.IO event-driven updates**: Listens for `telemetry_update` and `ai_diagnosis_result` events pushed from the backend, avoiding frontend polling for live updates.
+* **Socket.IO event-driven updates**: Listens for `telemetry_update` and `ai_diagnosis_result` events pushed from the backend, so the dashboard does not poll.
 * **Multi-dimensional time-series visualization (Dynamic Timeseries Visualization)**: Built with React and Recharts as dual-Y-axis dynamic monitoring charts, decoupling the rendering of high-frequency soil moisture and ambient temperature time-series data.
 * **Multi-modal diagnosis gallery (`AiVisionGallery.jsx`)**: Connects to MinIO S3 static images, displaying AI visual diagnosis labels and environmental health scores in real time.
 
@@ -304,7 +304,7 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 │   ├── Dockerfile                # AI microservice Docker build file
 │   └── requirements.txt          # Python dependencies
 ├── backend/                      # Node.js core backend
-│   ├── assets/                   # Test/simulation plant leaf images
+│   ├── assets/                   # Photos for simulateCamera.js (not in Git; plant1.jpg is used if present, otherwise a sample is downloaded)
 │   ├── scripts/                  # Edge hardware simulation & E2E stress test suite
 │   │   ├── simulateCamera.js     # ESP32-CAM image upload & Redis task dispatch simulation
 │   │   ├── simulateDevice.js     # ESP32 telemetry & relay actuation simulation
@@ -400,13 +400,13 @@ docker compose up -d --build
 To ensure this project can complete full integration testing and acceptance without physical hardware, the project provides complete simulation scripts. Start the containers first, then run these from the project root:
 
 ```
-# Install dependencies once
+# Install dependencies once (needs Node.js 20 or newer)
 npm install --prefix backend
 
-# Simulate sending real-time sensor telemetry data
+# Simulate live sensor readings (keeps running, so use a separate terminal)
 node backend/scripts/simulateDevice.js
 
-# Simulate ESP32-CAM photo upload and trigger AI diagnosis
+# Simulate the ESP32-CAM. It keeps running and waits for "Snapshot & AI" on the dashboard or /photo in Telegram
 node backend/scripts/simulateCamera.js
 
 # Simulate backfilling 60 historical time-series records to validate continuous aggregates
@@ -416,12 +416,15 @@ node backend/scripts/simulateBackfill.js
 ## Tests
 
 ```bash
+pip install -r ai-service/requirements.txt
 (cd ai-service && python -m unittest discover tests)
 (cd backend && npm install && npm test)
 python -m unittest discover firmware/tests
 ```
 
-The first two need `redis-server` on your machine. They start a private one and do not touch the app's Redis. No test sends Telegram messages.
+The AI service and backend tests need `redis-server` on your machine. They start a private one and do not touch the app's Redis. No test sends Telegram messages. One test checks the real models and is skipped when the model files are missing.
+
+GitHub Actions (`.github/workflows/ci.yml`) run the lint check, these tests and the frontend build. The model files are not in the repository, so CI does not check real diagnoses.
 
 To run a photo task from the dead-letter list again:
 

@@ -89,6 +89,7 @@ async function getNextSampleImage() {
     return defaultSamplePath;
   }
 
+  fs.mkdirSync(ASSETS_FOLDER, { recursive: true }); // not in Git, so missing in a fresh clone
   return await downloadFallbackImage(defaultSamplePath);
 }
 
