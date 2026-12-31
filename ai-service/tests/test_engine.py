@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -87,11 +88,18 @@ class DecisionTests(unittest.TestCase):
     def test_missing_model_and_bad_output_are_unknown(self):
         engine = PlantAIEngine(vision_model_path='missing.onnx', tabular_model_path='missing.joblib')
         self.assertEqual(engine.predict(image_bytes())['diagnosis'], 'Unknown')
+        self.assertIsNone(engine.predict(image_bytes())['health_score'])   # never an invented score
         self.assertEqual(self.predict([0.5, 0.5]), ('Unknown', 'NORMAL'))
 
     def test_unsupported_classes_are_rejected(self):
         with self.assertRaises(ValueError):
             make_engine([1.0, 0.0], names="{0: 'cat', 1: 'dog'}")
+
+
+    def test_failing_health_model_gives_no_score(self):
+        engine = make_engine([0.0, 1.0, 0.0])
+        engine.xgb_model = mock.Mock(predict=mock.Mock(side_effect=ValueError('bad input')))
+        self.assertIsNone(engine.predict(image_bytes())['health_score'])
 
 
 class PreprocessTests(unittest.TestCase):

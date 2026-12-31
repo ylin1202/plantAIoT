@@ -23,7 +23,7 @@ ai_engine = PlantAIEngine()
 
 class DiagnosisResponse(BaseModel):
     diagnosis: str
-    health_score: float
+    health_score: float | None   # None when the health model is missing or fails
     action_required: str
 
 @app.get("/")

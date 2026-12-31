@@ -32,6 +32,26 @@ def job(name='a.jpg'):
     return json.dumps({"data": {"device_id": "d1", "image_name": name}}).encode()
 
 
+class ReportTest(unittest.TestCase):
+    def report(self, score):
+        """Run one task and return the Telegram caption, the saved result and the broadcast."""
+        worker = make_worker(1)
+        worker.redis_client = mock.Mock()
+        worker.ai_engine.predict.return_value = {**RESULT, "health_score": score}
+        with mock.patch.object(worker, 'fetch_latest_telemetry', return_value=(50.0, 24.0, 65.0)), \
+                mock.patch.object(worker, 'save_analysis_to_db') as save, \
+                mock.patch.object(worker, 'send_telegram_photo') as send:
+            worker.process_task(job().decode())
+        return send.call_args.args[1], save.call_args.args[3], json.loads(worker.redis_client.publish.call_args.args[1])
+
+    def test_missing_score_is_not_replaced_by_a_number(self):
+        caption, saved, broadcast = self.report(None)
+        self.assertIn('Health Score: *N/A*', caption)
+        self.assertIsNone(saved['health_score'])
+        self.assertIsNone(broadcast['health_score'])
+        self.assertIn('Health Score: *4.0 / 5.0*', self.report(4.0)[0])
+
+
 @unittest.skipUnless(shutil.which('redis-server'), 'needs redis-server')
 class QueueTest(unittest.TestCase):
 

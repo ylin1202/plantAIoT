@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS actuation_logs (
     device_id       VARCHAR(50) NOT NULL,
     action_type     VARCHAR(50) NOT NULL, -- e.g., AUTO_RULE_WATER, MANUAL_WATER, TELEGRAM_WATER
     duration_sec    INT NOT NULL,
-    status          VARCHAR(50) NOT NULL, -- e.g., SUCCESS, REJECTED_NO_WATER, FAILED
+    status          VARCHAR(50) NOT NULL, -- e.g., SUCCESS, DISPATCHED (photo command sent), REJECTED_LOW_WATER
     created_at      TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
