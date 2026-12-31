@@ -153,3 +153,16 @@ test('the bot obeys only TELEGRAM_CHAT_ID, and ignores and logs everyone else', 
   assert.equal(warnings.mock.callCount(), 3);
   assert.match(warnings.mock.calls[0].arguments[0], /666/);
 });
+
+test('a photo command is logged as DISPATCHED, because the camera does not confirm it', async () => {
+  const { requestPhoto } = require('../src/camera');
+  const f = fakes();
+  await requestPhoto('WEB', f);
+  await requestPhoto('TELEGRAM', f);
+  assert.deepEqual(f.published.map((m) => m.action), ['CAPTURE_PHOTO', 'CAPTURE_PHOTO']);
+  assert.deepEqual(f.logs.map((l) => [l.action_type, l.status]), [['WEB_CAPTURE', 'DISPATCHED'], ['TELEGRAM_CAPTURE', 'DISPATCHED']]);
+});
+
+test('a slow connection to Telegram is not given up after 250 ms', () => {
+  assert.ok(require('node:net').getDefaultAutoSelectFamilyAttemptTimeout() >= 2000);
+});

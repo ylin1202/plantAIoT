@@ -1,6 +1,12 @@
+const net = require('node:net');
 const axios = require('axios');
 require('dotenv').config();
 const { startCooldown } = require('./cooldown');
+const { requestPhoto } = require('./camera');
+
+// Node gives up on each address after 250 ms by default. Telegram can take about that long
+// to answer, so messages were sometimes lost.
+net.setDefaultAutoSelectFamilyAttemptTimeout(3000);
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
@@ -165,18 +171,7 @@ function initBotPolling(dbPool, mqttClient, requestWatering) {
                 // Command 3: /photo - Trigger camera capture & AI analysis pipeline
                 else if (command === '/photo') {
                     await sendTelegramMessage('📸 *[Request Sent]* Triggering ESP32-CAM to capture image... Please wait for AI diagnosis.');
-
-                    // Align device identifier with system-wide topic schema
-                    const cameraTopic = `tenants/demo_tenant/devices/esp32_plant_01/control`;
-                    mqttClient.publish(cameraTopic, JSON.stringify({
-                        action: 'CAPTURE_PHOTO',
-                        timestamp: new Date().toISOString()
-                    }));
-
-                    await dbPool.query(
-                        `INSERT INTO actuation_logs (device_id, action_type, duration_sec, status) VALUES ($1, $2, $3, $4)`,
-                        ['esp32_plant_01', 'TELEGRAM_CAPTURE', 0, 'SUCCESS']
-                    );
+                    await requestPhoto('TELEGRAM', { db: dbPool, mqtt: mqttClient });
                 }
                 // Command 4: /start or greeting message
                 else if (command === '/start') {

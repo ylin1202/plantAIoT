@@ -17,6 +17,7 @@ const { telemetryQueue, initTelemetryWorker } = require('./queue');
 // Import Telegram bot polling service
 const { initBotPolling } = require('./telegram');
 const { requestManualWatering, waterRoute } = require('./automationEngine');
+const { requestPhoto } = require('./camera');
 
 const app = express();
 
@@ -225,20 +226,8 @@ app.post('/api/control/water', controlRateLimiter, waterRoute(deps));
 // POST /api/camera/capture - Web-triggered manual camera capture and AI diagnosis
 app.post('/api/camera/capture', controlRateLimiter, async (req, res) => {
   try {
-    const cameraTopic = 'tenants/demo_tenant/devices/esp32_plant_01/control';
-
-    mqttClient.publish(cameraTopic, JSON.stringify({
-      action: 'CAPTURE_PHOTO',
-      timestamp: new Date().toISOString(),
-    }));
-
-    await dbPool.query(
-      `INSERT INTO actuation_logs (device_id, action_type, duration_sec, status) VALUES ($1, $2, $3, $4)`,
-      ['esp32_plant_01', 'WEB_CAPTURE', 0, 'SUCCESS']
-    );
-
-    console.log(`[Control Center] Dispatched snapshot capture command to ${cameraTopic}`);
-    res.json({ success: true, message: 'Camera capture triggered successfully.' });
+    await requestPhoto('WEB', deps);
+    res.json({ success: true, message: 'Photo command sent to the camera.' });
   } catch (err) {
     console.error('[API Error] Failed to trigger camera capture:', err.message);
     res.status(500).json({ error: err.message });

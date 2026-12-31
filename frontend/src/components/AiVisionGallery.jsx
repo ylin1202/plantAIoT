@@ -173,9 +173,9 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
                 <div style={{ padding: '14px' }}>
                   <div style={{ fontSize: '12px', color: '#64748b', marginBottom: '8px', display: 'flex', justifyContent: 'space-between' }}>
                     <span>Device: <span style={{ color: '#94a3b8' }}>{item.device_id || deviceId}</span></span>
-                    {mainDetection.health_score && (
-                      <span style={{ color: '#38bdf8', fontWeight: 'bold' }}>Env Score: {mainDetection.health_score}/5.0</span>
-                    )}
+                    {mainDetection.health_score == null
+                      ? <span>Env Score: N/A</span>
+                      : <span style={{ color: '#38bdf8', fontWeight: 'bold' }}>Env Score: {mainDetection.health_score}/5.0</span>}
                   </div>
 
                   <div style={{ fontSize: '14px', color: '#f8fafc' }}>

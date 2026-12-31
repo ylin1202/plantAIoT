@@ -182,7 +182,7 @@ class PlantAIEngine:
         diagnosis_label = self._predict_vision(image_source)
 
         # Environmental telemetry evaluation via XGBoost
-        health_score = 3.5
+        health_score = None   # no score without the model
         if self.xgb_model:
             try:
                 input_features = np.array([[float(soil), float(temp), float(hum)]], dtype=np.float32)
@@ -191,7 +191,6 @@ class PlantAIEngine:
                 print(f"[XGBoost Evaluation Success] Inputs: ({soil}%, {temp}°C, {hum}%) -> Health Score: {health_score}")
             except Exception as e:
                 print(f"[PlantAIEngine Exception] XGBoost regression failed: {e}")
-                health_score = 3.5
         else:
             print("[PlantAIEngine Warning] xgb_model is None. Ensure 'tabular_health_scorer.joblib' is present in the working directory.")
 

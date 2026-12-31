@@ -43,7 +43,8 @@ function fakes(redis) {
       throw new Error(`unexpected query: ${sql}`);
     },
   };
-  f.mqtt = { connected: true, publishAsync: async (topic, msg) => { f.published.push({ topic, ...JSON.parse(msg) }); } };
+  const publish = (topic, msg) => { f.published.push({ topic, ...JSON.parse(msg) }); };
+  f.mqtt = { connected: true, publish, publishAsync: async (topic, msg) => publish(topic, msg) };
   f.io = { emit: (event, data) => f.emitted.push({ event, data }) };
   return f;
 }

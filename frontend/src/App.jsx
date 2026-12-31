@@ -10,6 +10,13 @@ import AiVisionGallery from './components/AiVisionGallery';
 
 const SOCKET_SERVER_URL = import.meta.env.VITE_SOCKET_SERVER_URL || 'http://localhost:5002';
 
+const LOG_STATUS_STYLES = {
+  SUCCESS: { backgroundColor: 'rgba(34, 197, 94, 0.2)', color: '#4ade80' },
+  // The photo command was sent, but the camera does not confirm it: neither success nor failure.
+  DISPATCHED: { backgroundColor: 'rgba(148, 163, 184, 0.2)', color: '#cbd5e1' },
+};
+const LOG_REJECTED_STYLE = { backgroundColor: 'rgba(239, 68, 68, 0.2)', color: '#fca5a5' };
+
 export default function App() {
   const [telemetryHistory, setTelemetryHistory] = useState([]);
   const [latestData, setLatestData] = useState(null);
@@ -293,8 +300,7 @@ export default function App() {
                       borderRadius: '4px',
                       fontSize: '11px',
                       fontWeight: 'bold',
-                      backgroundColor: log.status === 'SUCCESS' ? 'rgba(34, 197, 94, 0.2)' : 'rgba(239, 68, 68, 0.2)',
-                      color: log.status === 'SUCCESS' ? '#4ade80' : '#fca5a5'
+                      ...(LOG_STATUS_STYLES[log.status] || LOG_REJECTED_STYLE)
                     }}>
                       {log.status}
                     </span>
