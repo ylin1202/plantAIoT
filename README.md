@@ -204,6 +204,20 @@ The notebook chose 0.34, which has no effect: with three classes, the highest pr
 
 The 97% target was set after the test results were known, but the threshold itself uses validation photos only and the test was not run again. The validation photos contain no indoor plants, so neither number applies to them.
 
+#### Next experiment: model E with indoor plants
+
+[`ml/plant_health_indoor_model_E.ipynb`](ml/plant_health_indoor_model_E.ipynb) trains one more model, E. It uses the data, augmentation, starting weights, epochs and seed of D, plus photos from the Indoor Plant Disease dataset. **E has not been trained yet, so there are no results, and D stays in use.**
+
+* **Split**: 758 indoor photos are split into 458 for training, 110 for validation and 190 for testing. The split of all other datasets is unchanged. Each indoor training photo is used three times per epoch, about 10% of the training images.
+* **Same leaf, same split**: the dataset shows many leaves several times. A manual review of the photos joined the 485 original groups into 142, so that photos of the same leaf should not appear in both training and testing. Some leaves look nearly alike, so a few may have been missed.
+* **Rule for replacing D**, fixed before training and checked on validation photos only: indoor macro F1 must be at least 0.05 higher with a 95% interval above 0, and macro F1 on real crop photos may drop by at most 0.02.
+
+When reading the results, keep in mind:
+
+* Indoor data was added after seeing the first test results.
+* The crop test photos are used for the second time. The indoor test photos were also part of the first test of A to D.
+* The indoor data covers only three plants (money, snake and spider plant), as cut-out leaves on a plain background. It does not represent all potted plants.
+
 #### Limitations
 
 * **No indoor plants in the training data.** On indoor plants, D scores 0.61, below B at 0.73.
@@ -315,6 +329,7 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 │   └── package.json
 ├── ml/
 │   ├── plant_health_training.ipynb # Colab training & evaluation notebook
+│   ├── plant_health_indoor_model_E.ipynb # Colab notebook: adds indoor plants (model E)
 │   ├── evaluate_my_photos.ipynb    # Test finished models on your own photos
 │   ├── set_confidence_threshold.py # Changes the Uncertain threshold stored in best.onnx
 │   └── train_health_scorer.py    # Trains the XGBoost health scorer on synthetic data
