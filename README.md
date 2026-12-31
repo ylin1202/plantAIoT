@@ -258,7 +258,7 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 
 ### Distributed Load-Leveling & Asynchronous Tasks
 
-* **BullMQ traffic leveling (`queue.js`)**: High-frequency sensor telemetry reported via MQTT is enqueued into a Redis-backed BullMQ queue; by limiting worker concurrency (Concurrency: 5), traffic leveling smooths out batch writes into the TimescaleDB time-series database.
+* **BullMQ traffic leveling (`queue.js`)**: High-frequency sensor telemetry reported via MQTT is enqueued into a Redis-backed BullMQ queue; each reading is written with its own `INSERT`, and a worker concurrency of 5 limits how many are processed at the same time, so a burst waits in the queue instead of overloading TimescaleDB.
 * **Separate photo API and worker (`main.py`, `worker.py`)**: `ai-api` only answers `/api/v1/predict`. `ai-worker` is the only reader of the photo queue, a plain Redis list (`bull:aiVisionQueue:wait`, not a BullMQ-managed queue).
 * **No lost photo tasks (`worker.py`)**: `BLMOVE` keeps a task in `ai:vision:processing` until it is finished, and a restarted worker takes unfinished tasks back. A task is tried up to 3 times and then moved to `ai:vision:dead`, with the reason in `ai:vision:dead:reasons`. After a crash a task can run twice, so a Telegram message may be repeated. Run only one `ai-worker`.
 * **Telegram bidirectional interaction gateway (`telegram.js`)**: Polls `getUpdates` every 2 seconds to receive `/status`, `/water`, `/photo` remote control commands (only from the chat in `TELEGRAM_CHAT_ID`; other messages are ignored and logged), and automatically dispatches image/text alert notifications when sensor data is abnormal or an AI visual diagnosis completes.
@@ -352,14 +352,16 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 
 | Service | Container | Internal/External Port | Description |
 |---------|-----------|-------------------------|--------------|
-| timescaledb | aiot-timescaledb | 5433:5432 | TimescaleDB time-series database |
-| redis | aiot-redis | 6380:6379 | Cache, BullMQ queue & Pub/Sub message relay |
-| emqx | aiot-emqx | 1883:1883 / 18083:18083 | MQTT broker transport & EMQX dashboard |
-| minio | aiot-minio | 9000:9000 / 9001:9001 | S3 object storage API & MinIO console |
+| timescaledb | aiot-timescaledb | 127.0.0.1:5433:5432 | TimescaleDB time-series database |
+| redis | aiot-redis | 127.0.0.1:6380:6379 | Cache, BullMQ queue & Pub/Sub message relay |
+| emqx | aiot-emqx | 1883:1883 / 127.0.0.1:18083:18083 | MQTT broker transport & EMQX dashboard |
+| minio | aiot-minio | 127.0.0.1:9000:9000 / 127.0.0.1:9001:9001 | S3 object storage API & MinIO console |
 | ai-api | aiot-ai-api | 8000:8000 | FastAPI image inference microservice |
 | ai-worker | aiot-ai-worker | (internal network) | Persistent Redis queue consumer worker |
 | backend | aiot-backend | 5002:5002 | Node.js backend API, Socket.IO & MQTT coordinator |
 | frontend | aiot-frontend | 5173:5173 | React 19 + Vite frontend monitoring dashboard |
+
+Ports that start with `127.0.0.1` can only be reached from the computer that runs Docker, so the dashboard shows photos only on that computer. MQTT (1883) stays open to the network for the ESP32.
 
 ## Quickstart
 
