@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import io from 'socket.io-client';
 import axios from 'axios';
 import {
@@ -21,16 +21,6 @@ export default function App() {
   const [isCapturing, setIsCapturing] = useState(false);
   const [controlMessage, setControlMessage] = useState(null);
 
-  // Fetch recent actuation control logs
-  const fetchControlLogs = async () => {
-    try {
-      const res = await axios.get(`${SOCKET_SERVER_URL}/api/control/logs`);
-      setActuationLogs(res.data);
-    } catch (err) {
-      console.error("Failed to load control logs:", err);
-    }
-  };
-
   useEffect(() => {
     // Fetch initial telemetry history and actuation logs
     axios.get(`${SOCKET_SERVER_URL}/api/telemetry/recent?device_id=esp32_plant_01`)
@@ -44,7 +34,9 @@ export default function App() {
       })
       .catch(err => console.error("Failed to fetch historical telemetry data:", err));
 
-    fetchControlLogs();
+    axios.get(`${SOCKET_SERVER_URL}/api/control/logs`)
+      .then(res => setActuationLogs(res.data))
+      .catch(err => console.error("Failed to load control logs:", err));
 
     // Establish real-time Socket.IO connection
     const socket = io(SOCKET_SERVER_URL);

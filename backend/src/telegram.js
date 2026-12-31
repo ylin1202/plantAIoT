@@ -102,17 +102,24 @@ async function handleWaterCommand(requestWatering) {
     }
 }
 
+// Anyone can find and message a bot, so only the chat in TELEGRAM_CHAT_ID may use it.
+function isAllowedChat(message) {
+    if (String(message.chat?.id) === CHAT_ID) return true;
+    console.warn(`[Telegram Bot] Ignored a message from chat ${message.chat?.id}, which is not TELEGRAM_CHAT_ID.`);
+    return false;
+}
+
 // 5. Telegram Bot long-polling command listener
 let lastUpdateId = 0;
 function initBotPolling(dbPool, mqttClient, requestWatering) {
-    if (!BOT_TOKEN) return;
+    if (!BOT_TOKEN || !CHAT_ID) return;
 
     // Automatically register command menu on initialization
     registerBotCommands();
 
     console.log('[Telegram Bot] Initializing long-polling command listener (/status, /water, /photo)...');
 
-    setInterval(async () => {
+    return setInterval(async () => {
         try {
             const res = await axios.get(`${TELEGRAM_API}/getUpdates`, {
                 params: { offset: lastUpdateId + 1, timeout: 2 }
@@ -122,7 +129,7 @@ function initBotPolling(dbPool, mqttClient, requestWatering) {
             for (const update of updates) {
                 lastUpdateId = update.update_id;
                 const msg = update.message;
-                if (!msg || !msg.text) continue;
+                if (!msg || !msg.text || !isAllowedChat(msg)) continue;
 
                 // Normalize incoming command: isolate first token, strip bot tag, convert to lowercase
                 const rawText = msg.text.trim();

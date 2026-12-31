@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y redis-server
+      - run: npm ci
+        working-directory: backend
+      - run: npm test
+        working-directory: backend
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: ai-service/requirements.txt
+      - run: sudo apt-get update && sudo apt-get install -y redis-server
+      - run: pip install -r ai-service/requirements.txt
+      # best.onnx and tabular_health_scorer.joblib are not in the repository. The test that
+      # needs them is skipped here, so CI does not check real diagnoses. Run it locally.
+      - run: python -m unittest discover -v tests
+        working-directory: ai-service
+      - run: python -m unittest discover -v firmware/tests

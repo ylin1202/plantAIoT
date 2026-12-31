@@ -1,6 +1,8 @@
 """Run from ai-service/: python -m unittest discover tests"""
 import io
+import json
 import os
+import subprocess
 import sys
 import unittest
 
@@ -119,6 +121,27 @@ class PreprocessTests(unittest.TestCase):
             raw = image_bytes(size)
             expected = classify_transforms(320)(Image.open(io.BytesIO(raw)).convert('RGB')).numpy()
             np.testing.assert_allclose(PlantAIEngine.preprocess_image(raw)[0], expected, atol=1e-6)
+
+
+SERVICE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODEL_FILES = [os.path.join(SERVICE_DIR, f) for f in ('best.onnx', 'tabular_health_scorer.joblib')]
+
+
+@unittest.skipUnless(all(map(os.path.exists, MODEL_FILES)),
+                     'model files are not in the repository (see "Model files" in README.md)')
+class RealModelTests(unittest.TestCase):
+    def test_real_models_load_and_answer(self):
+        # Own process: on macOS, XGBoost and the PyTorch loaded by another test cannot share one.
+        code = ("import json, sys; from engine import PlantAIEngine\n"
+                "result = PlantAIEngine(*sys.argv[1:]).predict(sys.stdin.buffer.read(), 50.0, 24.0, 65.0)\n"
+                "print(json.dumps(result))")
+        out = subprocess.run([sys.executable, '-c', code, *MODEL_FILES], cwd=SERVICE_DIR, input=image_bytes(),
+                             stdout=subprocess.PIPE, check=True).stdout.decode()
+        self.assertNotIn('Error', out)
+        result = json.loads(out.splitlines()[-1])
+        self.assertIn(result['diagnosis'], PlantAIEngine.CLASS_NAMES + ['Uncertain'])   # not Unknown
+        self.assertTrue(1.0 <= result['health_score'] <= 5.0)
+        self.assertIn('XGBoost Evaluation Success', out)
 
 
 if __name__ == '__main__':

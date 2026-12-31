@@ -125,3 +125,31 @@ test('unknown water level: refused with a single message; missing soil moisture 
   await processAutomationRules({ device_id: 'c', water_level: 80 }, f);
   assert.equal(f.published.length, 0);
 });
+
+test('the bot obeys only TELEGRAM_CHAT_ID, and ignores and logs everyone else', async (t) => {
+  const { initBotPolling } = require('../src/telegram');
+  const axios = require('axios');
+  const update = (update_id, chat, text) => ({ update_id, message: { text, ...(chat && { chat: { id: chat } }) } });
+  const batches = [[update(1, 666, '/water'), update(2, 666, '/photo'), update(3, null, '/status'), update(4, 1, '/water')]];
+  t.mock.method(axios, 'get', async () => ({ data: { result: batches.shift() ?? [] } }));
+  const warnings = t.mock.method(console, 'warn', () => {});
+  t.mock.timers.enable({ apis: ['setInterval'] });
+
+  const requests = [], photos = [];
+  let answered;
+  const done = new Promise((resolve) => { answered = resolve; });
+  const timer = initBotPolling(f.db, { publish: (topic) => photos.push(topic) }, async (r) => {
+    requests.push(r); answered(); return { triggered: true, message: 'ok' };
+  });
+  sent.length = 0;
+  t.mock.timers.tick(2000);
+  await done;
+  await new Promise(setImmediate);
+  clearInterval(timer);
+
+  assert.equal(requests.length, 1); // only the message from chat 1
+  assert.deepEqual(photos, []);
+  assert.deepEqual(sent, ['💦 ok']); // strangers get no answer
+  assert.equal(warnings.mock.callCount(), 3);
+  assert.match(warnings.mock.calls[0].arguments[0], /666/);
+});

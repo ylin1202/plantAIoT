@@ -99,9 +99,14 @@ class PlantAIWorker:
         try:
             with open(image_path, 'rb') as photo:
                 payload = {'chat_id': self.chat_id, 'caption': caption, 'parse_mode': 'Markdown'}
-                requests.post(url, data=payload, files={'photo': photo}, timeout=10)
+                response = requests.post(url, data=payload, files={'photo': photo}, timeout=10)
+            if response.ok:
+                print("[Telegram Bot] Report sent.", flush=True)
+            else:
+                print(f"[Telegram Bot] Report refused ({response.status_code}): {response.text[:200]}", flush=True)
         except Exception as e:
-            print(f"[Telegram Bot] Dispatch failed: {e}", flush=True)
+            # Only the type: the text of a requests error contains the URL, and so the bot token
+            print(f"[Telegram Bot] Dispatch failed: {type(e).__name__}", flush=True)
 
     def notify_backend_socket(self, device_id, image_name, res):
         """Publish diagnostic inference results to Redis Pub/Sub channel for real-time frontend propagation."""
