@@ -9,7 +9,7 @@ This project is a full-stack, Edge-to-Cloud AIoT plant monitoring platform. The 
 * Real-time MQTT Streaming
 * TimescaleDB Time-series Analytics
 * Redis BullMQ Asynchronous Pipeline
-* Tiered Closed-loop Irrigation (sensor rules + AI-vision advisory)
+* Closed-loop Irrigation driven by soil moisture only (photos never start the pump)
 * Dockerized Microservices
 
 ## Tech Stack
@@ -18,7 +18,7 @@ This project is a full-stack, Edge-to-Cloud AIoT plant monitoring platform. The 
 |-------|------------|---------|
 | **Frontend** | React · Vite · Recharts | Real-time monitoring dashboard |
 | **Backend** | Node.js · Express · Socket.IO | REST API, MQTT bridge, WebSocket server |
-| **AI Service** | FastAPI · YOLOv8 · ONNX Runtime · XGBoost | Plant disease classification & health scoring |
+| **AI Service** | FastAPI · YOLOv8 · ONNX Runtime · XGBoost | Plant photo diagnosis & health scoring |
 | **Database** | TimescaleDB · Redis | Time-series storage, cache, BullMQ queue |
 | **Object Storage** | MinIO | S3-compatible image storage |
 | **Messaging** | MQTT · EMQX | Device telemetry and remote control |
@@ -70,7 +70,7 @@ This project is a full-stack, Edge-to-Cloud AIoT plant monitoring platform. The 
              | FastAPI AI Microservice   |                  | TimescaleDB                |
              |---------------------------|                  | sensor_telemetry           |
              | • REST Prediction API     |                  | (30-day retention)         |
-             | • Background Queue Worker |                  +-------------+--------------+
+             | • Queue Worker            |                  +-------------+--------------+
              | • YOLOv8-cls (ONNX)       |                                |
              | • XGBoost Health Scoring  |                                v
              | • Decision Engine         |                  +----------------------------+
@@ -124,7 +124,7 @@ MinIO
 Redis list (bull:aiVisionQueue:wait)
   │
   ▼
-FastAPI worker (YOLOv8-cls + XGBoost)
+ai-worker (YOLOv8-cls + XGBoost)
   │
   ▼
 TimescaleDB (ai_image_analyses)
@@ -151,50 +151,117 @@ Docker Compose
 └── timescaledb
 ```
 
-## Dual AI Model Training & Benchmark Metrics
+## AI Models
 
-This project uses two collaborative inference models — a visual pathology diagnosis model and an environmental physiology regression model, evaluated on Google Colab GPU (Tesla T4):
+### Photo diagnosis (YOLOv8n-cls)
 
-### Visual Pathology AI (YOLOv8-cls Lightweight Classification Model)
+The AI service reports one of these results for each photo:
 
-**Dataset source & preprocessing**: Based on the PlantVillage dataset (originally 39 classes, 55,448 images), classes suitable for potted-plant appearance observation were filtered and consolidated into 4 general health indicators (Healthy, Yellowing_or_Drying, Diseased_or_Blight, Background). The three pathology classes were balance-sampled to 2,500 images each, combined with 1,143 environmental background negative samples (8,643 images total, split 8:2 into a 6,914-image training set and a 1,729-image validation set).
+| `diagnosis` | Meaning | `action_required` |
+|---|---|---|
+| `Healthy` | No visible symptoms | `NORMAL` |
+| `Unhealthy` | Visible symptoms; the cause is not identified | `INSPECT_PLANT` |
+| `Background` | No plant recognised. The camera always faces the plant, so the dashboard and Telegram show "No plant detected, please check the camera or retake" in a neutral style | `NORMAL` |
+| `Uncertain` | Confidence is below the threshold | `NORMAL` |
+| `Unknown` | The model is missing or inference failed | `NORMAL` |
 
-**Model architecture & hyperparameters**: Based on yolov8n-cls, with a defined input resolution, batch size 64, and the AdamW optimizer, plus rotation, flip, and HSV wide-gamut augmentation. Fine-tuned on the dataset above.
+`INSPECT_PLANT` asks a person to look at the plant. **A photo never starts the pump.**
 
-**ONNX optimization**: After training, the model was exported as a static-graph ONNX model (`best.onnx`), achieving a single-inference latency of only ~1.7 ms on CPU.
+The confidence threshold and temperature are read from the ONNX metadata. The model in use has a threshold of 0.66 (see [Uncertain threshold](#uncertain-threshold)). Models without that metadata use a provisional, uncalibrated threshold of 0.60. The original 4-class model still works: `Diseased_or_Blight` and `Yellowing_or_Drying` are merged into `Unhealthy`.
 
-**Validation set performance**:
-* Top-1 Accuracy: 93.2%
-* Macro F1-Score: 91.8%
+**Training and evaluation**: [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) compares the original model with three retrained ones on PlantVillage and on real photos, and measures CPU latency. Run it in Colab with a T4 GPU; the steps and dataset licences are at the top of the notebook. A formal run stops twice before training so that you can check the plant-free photos and the most similar photos across splits. To test the finished models on your own photos later, without training again, use [`ml/evaluate_my_photos.ipynb`](ml/evaluate_my_photos.ipynb).
 
+#### Results
+
+Macro F1 on the test split, which was evaluated once, using the whole image. Higher is better.
+
+| Model | Real crop photos (PlantDoc, n=641) | 4 paired crops (n=320) | Indoor plants (n=758) |
+|---|---|---|---|
+| A: original model, not retrained | 0.465 | 0.538 | 0.326 |
+| B: PlantVillage only | 0.622 | 0.646 | 0.726 |
+| C: B + PlantDoc + plant-free scenes | 0.916 | 0.878 | 0.629 |
+| **D: same data as C, strong augmentation (in use)** | 0.925 | 0.873 | 0.610 |
+
+* **These scores do not use the Uncertain threshold**: every photo counts with its most likely class.
+* The paired crops are apple, grape, pepper and tomato, the only PlantDoc crops with both healthy and unhealthy photos. On the other crops, a model could score well by recognising the crop instead of its health.
+* D was chosen on validation photos, before the test. The test results were not used to change that choice.
+
+CPU latency on Google Colab with 2 CPU cores (Intel Xeon CPU @ 2.00GHz, 200 runs):
+
+| | p50 | p95 |
+|---|---|---|
+| Decoding, preprocessing and model | 22.6 ms | 47.7 ms |
+| Model only | 9.5 ms | 14.3 ms |
+
+#### Uncertain threshold
+
+The notebook chose 0.34, which has no effect: with three classes, the highest probability is always at least 0.333. The threshold was chosen again with a target accuracy of 97%, as the lowest value that reaches it on the 522 real validation photos (PlantDoc and plant-free scenes):
+
+| Threshold | Reported as `Uncertain` | Accuracy of the rest |
+|---|---|---|
+| 0.34 (before) | 0.0% (0 of 522) | 95.8% |
+| **0.66** | **4.0% (21 of 522)** | **97.0%** |
+
+The 97% target was set after the test results were known, but the threshold itself uses validation photos only and the test was not run again. The validation photos contain no indoor plants, so neither number applies to them.
+
+#### In progress: model E with indoor plants
+
+[`ml/plant_health_indoor_model_E.ipynb`](ml/plant_health_indoor_model_E.ipynb) trains one more model, E, to improve results on indoor plants. It uses the data, augmentation, starting weights, epochs and seed of D, plus photos from the Indoor Plant Disease dataset. **E is still being trained. D stays in use.**
+
+* **Split**: 758 indoor photos are split into 458 for training, 110 for validation and 190 for testing. The split of all other datasets is unchanged. Each indoor training photo is used three times per epoch, about 10% of the training images.
+* **Same leaf, same split**: the dataset shows many leaves several times. A manual review of the photos joined the 485 original groups into 142, so that photos of the same leaf should not appear in both training and testing. Some leaves look nearly alike, so a few may have been missed.
+* **Rule for replacing D**, fixed before training and checked on validation photos only: indoor macro F1 must be at least 0.05 higher with a 95% interval above 0, and macro F1 on real crop photos may drop by at most 0.02.
+
+Limits of this experiment:
+
+* Indoor data was added after seeing the first test results.
+* The crop test photos will be used for the second time. The indoor test photos were also part of the first test of A to D.
+* The indoor data covers only three plants (money, snake and spider plant), as cut-out leaves on a plain background. It does not represent all potted plants.
+
+#### Limitations
+
+* **No indoor plants in the training data.** On indoor plants, D scores 0.61, below B at 0.73.
+* **D calls 30% of indoor plant photos `Background`** (230 of 758; B: 18 of 758). "No plant detected" can therefore appear when a plant is clearly in view.
+* **C and D are very close.** D is slightly better on all real crop photos, C on the paired crops and on indoor plants. The results do not show that strong augmentation clearly helps.
+* The model has not been tested on photos from the ESP32 camera.
 
 ### Physiological Data AI (XGBoost Regression Health Scoring Model)
 
-Built a multivariate health-scoring regression model based on plant physiology domain knowledge and sensor environmental data.
+Scores the growing environment from 1.0 to 5.0 using soil moisture, temperature and humidity.
 
-**Physiological prior modeling & label generation**
+> **The labels come from a hand-written scoring formula, not from measured plants.** The metrics below only show how closely XGBoost reproduces that formula. They say nothing about how well it predicts real plant health.
 
-* **Theoretical basis**: Referenced plant physiology (Taiz & Zeiger) for the optimal-temperature photosynthesis response curve, soil field capacity, and the suitable vapor pressure deficit (VPD) range.
-* **Optimal constants**: Defined the golden growth range for indoor foliage plants — soil moisture 55%, ambient temperature 24°C, relative humidity 65%.
-* **Heuristic scoring function**: Built 1,200 multivariate data points aligned with the ESP32 sensor range, mapped to a continuous 1.0–5.0 health score **using a hand-designed heuristic scoring function** (not measured plant outcomes), with injected Gaussian noise simulating sensor error (split 8:2 into a 960-sample training set and a 240-sample test set).
-* **Model architecture**: XGBoost Regressor, trained (not fine-tuned) on the synthetic labels above.
+**Why synthetic data**: The first version was trained on the Kaggle [Indoor Plant Health and Growth dataset](https://www.kaggle.com/datasets/souvikrana17/indoor-plant-health-and-growth-dataset) and reached a test R² of -0.05, no better than always predicting the average. It was replaced with synthetic data.
 
-**Test set performance** (on held-out synthetic data, same distribution as training):
+**How the labels are made**
+* **Assumed optimum** for indoor foliage plants: soil moisture 55%, temperature 24°C, relative humidity 65%.
+* **Formula**: `5.0 - 0.04 × |soil - 55| - 0.07 × |temp - 24| - 0.015 × |humidity - 65|`, plus Gaussian noise (σ = 0.08), limited to 1.0–5.0.
+* **Data**: 1,200 generated samples, split into 960 for training and 240 for testing.
+
+**Agreement with the formula** (240 held-out synthetic samples):
 * Coefficient of determination (R²): 0.968
 * Root Mean Squared Error (RMSE): 0.109
 * Mean Absolute Error (MAE): 0.086
 
-> **Note on interpretation**: Because both the training and test labels come from the same heuristic scoring function, these metrics show how well XGBoost reproduces that function — not how accurately it predicts real plant health outcomes. No ground-truth plant health data was collected.
+### Model files
 
-**Model persistence**: Exported both as a native JSON structure (`tabular_health_scorer.json`) and a serialized Joblib file (`tabular_health_scorer.joblib`), for fast loading and inference in microservices or edge nodes.
+Model files are ignored by Git, so a fresh clone does not contain them. Put both in `ai-service/` **before** building the Docker images, because the build copies them in.
+
+| File | How to get it |
+|---|---|
+| `ai-service/best.onnx` | Run [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) in Colab. A formal run saves it to `MyDrive/Plant_AIoT_Models/real_world_eval/run2/best.onnx` on your Google Drive; download it from there, then set the threshold with `python ml/set_confidence_threshold.py ai-service/best.onnx 0.66` (needs `onnx`). The notebook also needs the original `best.pt` for its baseline, which is not in this repository; ask the project owner for it. |
+| `ai-service/tabular_health_scorer.joblib` | Run `python ml/train_health_scorer.py` from the project root. It needs `numpy pandas scikit-learn xgboost joblib`. |
+
+Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, every health score is a fixed 3.5.
 
 ## Core Engineering Highlights
 
 ### Distributed Load-Leveling & Asynchronous Tasks
 
-* **BullMQ traffic leveling (`queue.js`)**: High-frequency sensor telemetry reported via MQTT is enqueued into a Redis-backed BullMQ queue; by limiting worker concurrency (Concurrency: 5), traffic leveling smooths out batch writes into the TimescaleDB time-series database.
-* **FastAPI dual-mode service architecture (`main.py`)**: Provides a synchronous `/api/v1/predict` low-latency inference endpoint for real-time diagnosis needs, while a background daemon thread listens to a plain Redis list (`bull:aiVisionQueue:wait`, not a BullMQ-managed queue) and asynchronously consumes MinIO S3 images to complete end-to-end batch inference.
-* **Telegram bidirectional interaction gateway (`telegram.js`)**: Polls `getUpdates` every 2 seconds to receive `/status`, `/water`, `/photo` remote control commands, and automatically dispatches image/text alert notifications when sensor data is abnormal or an AI visual diagnosis completes.
+* **BullMQ traffic leveling (`queue.js`)**: High-frequency sensor telemetry reported via MQTT is enqueued into a Redis-backed BullMQ queue; each reading is written with its own `INSERT`, and a worker concurrency of 5 limits how many are processed at the same time, so a burst waits in the queue instead of overloading TimescaleDB.
+* **Separate photo API and worker (`main.py`, `worker.py`)**: `ai-api` only answers `/api/v1/predict`. `ai-worker` is the only reader of the photo queue, a plain Redis list (`bull:aiVisionQueue:wait`, not a BullMQ-managed queue).
+* **No lost photo tasks (`worker.py`)**: `BLMOVE` keeps a task in `ai:vision:processing` until it is finished, and a restarted worker takes unfinished tasks back. A task is tried up to 3 times and then moved to `ai:vision:dead`, with the reason in `ai:vision:dead:reasons`. After a crash a task can run twice, so a Telegram message may be repeated. Run only one `ai-worker`.
+* **Telegram bidirectional interaction gateway (`telegram.js`)**: Polls `getUpdates` every 2 seconds to receive `/status`, `/water`, `/photo` remote control commands (only from the chat in `TELEGRAM_CHAT_ID`; other messages are ignored and logged), and automatically dispatches image/text alert notifications when sensor data is abnormal or an AI visual diagnosis completes.
 
 ### TimescaleDB Time-Series Architecture
 
@@ -204,54 +271,64 @@ Built a multivariate health-scoring regression model based on plant physiology d
 
 ### Full-Stack Real-Time Streaming Dashboard
 
-* **Socket.IO event-driven updates**: Listens for `telemetry_update` and `ai_diagnosis_result` events pushed from the backend, avoiding frontend polling for live updates.
+* **Socket.IO event-driven updates**: Listens for `telemetry_update` and `ai_diagnosis_result` events pushed from the backend, so the dashboard does not poll.
 * **Multi-dimensional time-series visualization (Dynamic Timeseries Visualization)**: Built with React and Recharts as dual-Y-axis dynamic monitoring charts, decoupling the rendering of high-frequency soil moisture and ambient temperature time-series data.
 * **Multi-modal diagnosis gallery (`AiVisionGallery.jsx`)**: Connects to MinIO S3 static images, displaying AI visual diagnosis labels and environmental health scores in real time.
 
 ### Closed-Loop Care Decision Architecture
 
-* **Rule-based automated irrigation (`automationEngine.js`)**: The backend automation rule engine evaluates soil moisture against a 20% threshold upon receiving real-time sensor telemetry, then routes through a shared `attemptWatering()` executor (see below) before dispatching an MQTT `PUMP_ON` command.
-* **AI-driven early intervention (`engine.py` → `server.js`)**: During scheduled or manual camera diagnosis, if leaf yellowing (Yellowing_or_Drying) is detected together with low soil moisture (< 35%), the system determines an early water-deficiency symptom and proactively intervenes with watering (`PUMP_WATER`) to prevent irreversible plant damage; if disease spots (Diseased_or_Blight) are detected, it automatically dispatches a pest alert (`PEST_ALERT`). The diagnosis result is relayed from the AI worker to the backend over Redis Pub/Sub (`ai_diagnosis_channel`), where it is routed through the same watering executor as the sensor-threshold rule above.
-* **Shared cooldown & dry-run safety (`automationEngine.js: attemptWatering()`)**: Both trigger sources — the sensor-threshold rule and the AI-vision advisory — call one shared executor that enforces a single 5-minute cooldown debounce (in-memory) and validates the water tank level is above 5% before dispatching a pump command. This prevents the two independent trigger paths from double-actuating the pump or racing each other. Every attempt (success or rejection, tagged by trigger source) is logged to `actuation_logs`.
+* **Rule-based automated irrigation (`automationEngine.js`)**: The backend evaluates soil moisture against a 20% threshold for each live reading, then calls `attemptWatering()` (see below) before dispatching an MQTT `PUMP_ON` command.
+* **Old readings are only stored (`telemetry.js`)**: Readings older than 30 seconds, or marked `is_backfill`, are written to the database but do not reach the live dashboard, the alerts or the pump.
+* **Photo diagnosis is advisory (`engine.py` → `server.js`)**: An `Unhealthy` photo produces `INSPECT_PLANT`. The result is relayed over Redis Pub/Sub (`ai_diagnosis_channel`) to the dashboard and is never routed to the pump.
+* **One path to the pump (`automationEngine.js: attemptWatering()`)**: The automatic rule, the dashboard and Telegram `/water` share the same checks. The water level must be known and above 5% (for manual requests, from the last 5 minutes), the duration must be a whole number from 1 to 10 seconds, and MQTT must be connected. Each device has its own 5-minute cooldown in Redis, which also applies to manual watering and survives a backend restart. Commands and water-level refusals are logged to `actuation_logs`; other refusals are not.
+* **Alert cooldown (`telegram.js`)**: A low or unknown water level is reported at most once every 30 minutes per device, and dry soil at most once per minute.
 
 ### Edge Hardware Protection & Micro-Firmware
 
 * **Hardware-level dry-run protection interlock**: When the water level is below a safe threshold, the hardware forcibly refuses to activate the pump relay and triggers a buzzer alarm, preventing the motor from running dry and burning out.
 * **Firmware communication & sensor integration**: Uses MicroPython to integrate analog sensors (ADC soil moisture, water tank level), DHT11 temperature/humidity, an SSD1306 OLED screen, and a NeoPixel status light, with automatic MQTT reconnection on network disconnection.
+* **Clock (`plant_node.py`)**: The ESP32 sets its clock over NTP and sends Unix time in milliseconds. Without a correct clock it sends no timestamp, and the backend uses the arrival time. The backend also accepts seconds from older firmware.
+
+> **Not tested on hardware:** the analog sensors were moved from ADC2 to ADC1 pins, because ADC2 does not work while Wi-Fi is on. Before flashing this version, move the wires: soil 25 → 34, water level 26 → 35, rain 4 → 33. Then check the soil calibration values in `config.py` again.
 
 ## Repository Structure
 
 ```
 ├── ai-service/                   # Multi-modal AI microservice
 │   ├── engine.py                 # PlantAIEngine (ONNX + XGBoost dual-engine inference)
-│   ├── main.py                   # FastAPI REST server & background worker thread
-│   ├── worker.py                 # Redis queue consumer & MinIO image processing
-│   ├── best.onnx                 # YOLOv8-cls ONNX static-graph model file
-│   ├── tabular_health_scorer.joblib # XGBoost regression scoring model
+│   ├── main.py                   # FastAPI REST server
+│   ├── worker.py                 # Photo queue: retries, dead letters & MinIO image processing
+│   ├── tests/                    # Tests for the inference engine and the queue worker
+│   ├── best.onnx                 # Photo model (not in Git; see Model files)
+│   ├── tabular_health_scorer.joblib # Health scoring model (not in Git; see Model files)
 │   ├── Dockerfile                # AI microservice Docker build file
 │   └── requirements.txt          # Python dependencies
 ├── backend/                      # Node.js core backend
-│   ├── assets/                   # Test/simulation plant leaf images
+│   ├── assets/                   # Photos for simulateCamera.js (not in Git; plant1.jpg is used if present, otherwise a sample is downloaded)
 │   ├── scripts/                  # Edge hardware simulation & E2E stress test suite
 │   │   ├── simulateCamera.js     # ESP32-CAM image upload & Redis task dispatch simulation
 │   │   ├── simulateDevice.js     # ESP32 telemetry & relay actuation simulation
 │   │   ├── simulateBackfill.js   # Disconnection backfill time-series data generation script
 │   │   └── testBackfill.js       # Traffic-leveling stress test script
 │   ├── src/                      # Backend core modules
-│   │   ├── automationEngine.js   # Automation decision matrix & dry-run protection rule engine
+│   │   ├── automationEngine.js   # Watering checks (attemptWatering) & automatic rule
+│   │   ├── cooldown.js           # Cooldowns stored in Redis
 │   │   ├── queue.js              # BullMQ write queue & leveling worker
 │   │   ├── server.js             # Express API, Socket.IO & MQTT coordinator
-│   │   └── telegram.js           # Telegram bot command parsing & notification dispatch
+│   │   ├── telegram.js           # Telegram bot command parsing & notification dispatch
+│   │   └── telemetry.js          # Timestamps, storage & live/old decision for readings
+│   ├── test/                     # Backend and Docker configuration tests
 │   ├── Dockerfile                # Backend Docker build file
 │   └── package.json
 ├── firmware/
+│   ├── tests/                    # Firmware logic tests with simulated hardware
 │   └── esp32_plant_node/         # ESP32 MicroPython edge firmware
 │       ├── boot.py               # Network initialization & Wi-Fi connection lifecycle
 │       ├── config.py             # Pin definitions, threshold constants & MQTT settings
 │       ├── main.py               # Firmware main entry point
 │       ├── plant_node.py         # Sensor read loop, OLED, and hardware dry-run protection
 │       └── umqttsimple.py        # MicroPython lightweight MQTT client
-├── frontend/                     # React 18 + Vite frontend dashboard
+├── frontend/                     # React 19 + Vite frontend dashboard
 │   ├── src/
 │   │   ├── components/
 │   │   │   └── AiVisionGallery.jsx # MinIO image & AI diagnosis card gallery
@@ -260,6 +337,13 @@ Built a multivariate health-scoring regression model based on plant physiology d
 │   │   └── index.css             # Dark theme stylesheet
 │   ├── Dockerfile                # Frontend Vite containerized build file
 │   └── package.json
+├── ml/
+│   ├── plant_health_training.ipynb # Colab training & evaluation notebook
+│   ├── plant_health_indoor_model_E.ipynb # Colab notebook: adds indoor plants (model E)
+│   ├── evaluate_my_photos.ipynb    # Test finished models on your own photos
+│   ├── set_confidence_threshold.py # Changes the Uncertain threshold stored in best.onnx
+│   └── train_health_scorer.py    # Trains the XGBoost health scorer on synthetic data
+├── .env.example                  # Example settings for Docker Compose (also in each service folder)
 ├── docker-compose.yml            # 8-container microservice orchestration file
 └── init.sql                      # TimescaleDB initialization DDL, continuous aggregates & retention policies
 ```
@@ -268,28 +352,40 @@ Built a multivariate health-scoring regression model based on plant physiology d
 
 | Service | Container | Internal/External Port | Description |
 |---------|-----------|-------------------------|--------------|
-| timescaledb | aiot-timescaledb | 5433:5432 | TimescaleDB time-series database |
-| redis | aiot-redis | 6380:6379 | Cache, BullMQ queue & Pub/Sub message relay |
-| emqx | aiot-emqx | 1883:1883 / 18083:18083 | MQTT broker transport & EMQX dashboard |
-| minio | aiot-minio | 9000:9000 / 9001:9001 | S3 object storage API & MinIO console |
+| timescaledb | aiot-timescaledb | 127.0.0.1:5433:5432 | TimescaleDB time-series database |
+| redis | aiot-redis | 127.0.0.1:6380:6379 | Cache, BullMQ queue & Pub/Sub message relay |
+| emqx | aiot-emqx | 1883:1883 / 127.0.0.1:18083:18083 | MQTT broker transport & EMQX dashboard |
+| minio | aiot-minio | 127.0.0.1:9000:9000 / 127.0.0.1:9001:9001 | S3 object storage API & MinIO console |
 | ai-api | aiot-ai-api | 8000:8000 | FastAPI image inference microservice |
 | ai-worker | aiot-ai-worker | (internal network) | Persistent Redis queue consumer worker |
 | backend | aiot-backend | 5002:5002 | Node.js backend API, Socket.IO & MQTT coordinator |
-| frontend | aiot-frontend | 5173:5173 | React 18 + Vite frontend monitoring dashboard |
+| frontend | aiot-frontend | 5173:5173 | React 19 + Vite frontend monitoring dashboard |
+
+Ports that start with `127.0.0.1` can only be reached from the computer that runs Docker, so the dashboard shows photos only on that computer. MQTT (1883) stays open to the network for the ESP32.
 
 ## Quickstart
 
-**Configure environment variables**
+**1. Add the model files**
 
-```
-cp ai-service/.env.example ai-service/.env
-cp backend/.env.example backend/.env
-cp frontend/.env.example frontend/.env
+Follow [Model files](#model-files).
+
+**2. Configure environment variables**
+
+Run from the project root. `-n` keeps any `.env` file you already have.
+
+```bash
+cp -n .env.example .env
 ```
 
-**Start all microservice containers**
+This one file configures all containers. Change the example passwords. `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` must match `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD`. To use Telegram, set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`; leave them empty to turn it off.
 
-```
+The `.env` files in `ai-service/`, `backend/` and `frontend/` are only for running a service outside Docker (copy the `.env.example` next to them). They are not copied into the images.
+
+Images built before this change contain those files. Rebuild them, delete the old ones, and never publish them. If one was already shared, replace the Telegram token and the passwords.
+
+**3. Start all microservice containers**
+
+```bash
 docker compose up -d --build
 ```
 
@@ -303,17 +399,39 @@ docker compose up -d --build
 
 ## Running the End-to-End Simulation Suite
 
-To ensure this project can complete full integration testing and acceptance without physical hardware, the project provides complete simulation scripts:
+To ensure this project can complete full integration testing and acceptance without physical hardware, the project provides complete simulation scripts. Start the containers first, then run these from the project root:
 
 ```
-# Simulate sending real-time sensor telemetry data
+# Install dependencies once (needs Node.js 20 or newer)
+npm install --prefix backend
+
+# Simulate live sensor readings (keeps running, so use a separate terminal)
 node backend/scripts/simulateDevice.js
 
-# Simulate ESP32-CAM photo upload and trigger AI diagnosis
+# Simulate the ESP32-CAM. It keeps running and waits for "Snapshot & AI" on the dashboard or /photo in Telegram
 node backend/scripts/simulateCamera.js
 
 # Simulate backfilling 60 historical time-series records to validate continuous aggregates
 node backend/scripts/simulateBackfill.js
+```
+
+## Tests
+
+```bash
+pip install -r ai-service/requirements.txt
+(cd ai-service && python -m unittest discover tests)
+(cd backend && npm install && npm test)
+python -m unittest discover firmware/tests
+```
+
+The AI service and backend tests need `redis-server` on your machine. They start a private one and do not touch the app's Redis. No test sends Telegram messages. One test checks the real models and is skipped when the model files are missing.
+
+GitHub Actions (`.github/workflows/ci.yml`) run the lint check, these tests and the frontend build. The model files are not in the repository, so CI does not check real diagnoses.
+
+To run a photo task from the dead-letter list again:
+
+```bash
+docker exec aiot-redis redis-cli LMOVE ai:vision:dead bull:aiVisionQueue:wait LEFT RIGHT
 ```
 
 ## Protocols & API Reference
@@ -322,7 +440,7 @@ node backend/scripts/simulateBackfill.js
 
 * `GET /api/telemetry/recent?device_id=...`: Get the latest 50 sensor data records.
 * `GET /api/ai-analyses?limit=...`: Get the latest AI image diagnosis records and MinIO image links.
-* `POST /api/control/water`: Perform dry-run protection validation and send an MQTT watering command.
+* `POST /api/control/water`: Water a device (`device_id`, `duration_sec` from 1 to 10). Refusals return a `reason`: `invalid_duration` or `low_water` (400), `unknown_water` (409), `cooldown` (429), `mqtt_offline` (503).
 * `POST /api/camera/capture`: Manually trigger a camera snapshot and enqueue it for AI analysis.
 * `GET /api/control/logs`: Get the most recent 10 relay actuation records.
 

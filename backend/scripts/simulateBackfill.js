@@ -17,7 +17,8 @@ mqttClient.on('connect', async () => {
     const backfillPayload = {
       device_id: 'esp32_plant_01',
       timestamp: pastTimestamp,
-      soil_moisture: parseFloat((22.0 + Math.sin(i) * 2).toFixed(1)),
+      // Dry enough to start watering if these old records were treated as live
+      soil_moisture: parseFloat((15.0 + Math.sin(i) * 2).toFixed(1)),
       temperature: 25.8,
       humidity: 62.0,
       light_lux: 420,
@@ -29,6 +30,7 @@ mqttClient.on('connect', async () => {
   }
 
   console.log('[Backfill Complete] 60 offline historical records successfully dispatched to MQTT.');
+  console.log('They must appear in the database, but must not start watering.');
   console.log('Check backend console: BullMQ Queue is actively rate-limiting and smoothing database ingestion (Concurrency: 5) into TimescaleDB.');
   setTimeout(() => process.exit(0), 1000);
 });

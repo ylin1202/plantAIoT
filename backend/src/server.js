@@ -16,10 +16,7 @@ const { telemetryQueue, initTelemetryWorker } = require('./queue');
 
 // Import Telegram bot polling service
 const { initBotPolling } = require('./telegram');
-
-// Import shared watering executor (cooldown + dry-run safety), also used by
-// the sensor-threshold rule inside queue.js -> automationEngine.js
-const { attemptWatering } = require('./automationEngine');
+const { requestManualWatering, waterRoute } = require('./automationEngine');
 
 const app = express();
 
@@ -61,7 +58,7 @@ redisSub.subscribe('ai_diagnosis_channel', (err) => {
   }
 });
 
-redisSub.on('message', async (channel, message) => {
+redisSub.on('message', (channel, message) => {
   if (channel === 'ai_diagnosis_channel') {
     try {
       const diagnosisData = JSON.parse(message);
@@ -83,21 +80,6 @@ redisSub.on('message', async (channel, message) => {
 
       console.log('[Backend] AI diagnosis broadcasted to React clients:', formattedData.device_id);
       io.emit('ai_diagnosis_result', formattedData);
-
-      // AI-vision-triggered watering advisory: engine.py flags action_required
-      // when it sees leaf yellowing combined with low soil moisture. Route it
-      // through the SAME cooldown/dry-run-safety executor used by the
-      // sensor-threshold rule, so the two trigger sources cannot race each
-      // other or double-actuate the pump.
-      if (diagnosisData.action_required === 'PUMP_WATER') {
-        const waterLevel = diagnosisData.water_level;
-        if (waterLevel == null) {
-          console.warn('[AI Vision Trigger] Missing water_level in diagnosis payload; skipping automated watering for safety.');
-        } else {
-          console.log(`[AI Vision Trigger] engine.py flagged PUMP_WATER for ${diagnosisData.device_id}. Evaluating watering.`);
-          await attemptWatering(diagnosisData.device_id, waterLevel, mqttClient, dbPool, 'AI_VISION');
-        }
-      }
     } catch (err) {
       console.error('[Redis Sub] Failed to parse AI diagnosis payload:', err.message);
     }
@@ -160,6 +142,17 @@ mqttClient.on('message', async (topic, message) => {
     console.error('[MQTT] Failed to enqueue telemetry message:', err.message);
   }
 });
+
+// Cooldowns. Commands fail after a few retries instead of waiting forever, and
+// without a working cooldown the pump is not started.
+const redis = new Redis({
+  host: process.env.REDIS_HOST || 'localhost',
+  port: parseInt(process.env.REDIS_PORT || '6379'),
+  maxRetriesPerRequest: 3,
+});
+redis.on('error', (err) => console.error('[Redis] Cooldown connection error:', err.message));
+
+const deps = { db: dbPool, io, mqtt: mqttClient, redis };
 
 // ==================== REST APIs ====================
 
@@ -227,57 +220,7 @@ app.get('/api/ai/recent', fetchAiAnalyses);
 app.get('/api/ai-analyses', fetchAiAnalyses);
 
 // POST /api/control/water - Manual remote watering control
-app.post('/api/control/water', controlRateLimiter, async (req, res) => {
-  const { device_id = 'esp32_plant_01', tenant_id = 'demo_tenant', duration_sec = 3 } = req.body;
-
-  try {
-    // Dry-run safety interlock: verify water level before actuation
-    const checkRes = await dbPool.query(
-      `SELECT water_level FROM sensor_telemetry WHERE device_id = $1 ORDER BY time DESC LIMIT 1`,
-      [device_id]
-    );
-
-    const currentWaterLevel = checkRes.rows[0]?.water_level ?? 100;
-
-    if (currentWaterLevel <= 5) {
-      await dbPool.query(
-        `INSERT INTO actuation_logs (device_id, action_type, duration_sec, status) VALUES ($1, $2, $3, $4)`,
-        [device_id, 'MANUAL_WATER', duration_sec, 'REJECTED_NO_WATER']
-      );
-
-      return res.status(400).json({
-        success: false,
-        message: 'Warning: Water reservoir level is critically low (<= 5%). Actuation aborted to prevent pump dry-run damage.',
-      });
-    }
-
-    // Publish MQTT downlink command
-    const controlTopic = `tenants/${tenant_id}/devices/${device_id}/control`;
-    const commandPayload = JSON.stringify({
-      action: 'PUMP_ON',
-      duration_sec: duration_sec,
-      timestamp: new Date().toISOString(),
-    });
-
-    mqttClient.publish(controlTopic, commandPayload);
-
-    // Persist execution log into TimescaleDB
-    const logRes = await dbPool.query(
-      `INSERT INTO actuation_logs (device_id, action_type, duration_sec, status)
-       VALUES ($1, $2, $3, $4) RETURNING *`,
-      [device_id, 'MANUAL_WATER', duration_sec, 'SUCCESS']
-    );
-
-    // Broadcast updated actuation log via Socket.IO
-    io.emit('new_actuation_log', logRes.rows[0]);
-
-    console.log(`[Control Center] Dispatched watering command to ${controlTopic} (${duration_sec}s)`);
-    res.json({ success: true, message: 'Watering command dispatched successfully.', log: logRes.rows[0] });
-  } catch (err) {
-    console.error('[API Error] Remote watering control failed:', err.message);
-    res.status(500).json({ error: 'Internal Server Error', details: err.message });
-  }
-});
+app.post('/api/control/water', controlRateLimiter, waterRoute(deps));
 
 // POST /api/camera/capture - Web-triggered manual camera capture and AI diagnosis
 app.post('/api/camera/capture', controlRateLimiter, async (req, res) => {
@@ -324,6 +267,6 @@ const PORT = process.env.PORT || 5002;
 server.listen(PORT, () => {
   console.log(`[Server] Node.js backend running on port ${PORT}`);
 
-  initBotPolling(dbPool, mqttClient);
-  initTelemetryWorker(dbPool, io, mqttClient);
+  initBotPolling(dbPool, mqttClient, (request) => requestManualWatering(request, deps));
+  initTelemetryWorker(deps);
 });

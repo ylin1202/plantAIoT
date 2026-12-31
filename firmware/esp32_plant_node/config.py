@@ -13,9 +13,12 @@ MQTT_TOPIC_CONTROL   = f"tenants/{TENANT_ID}/devices/{DEVICE_ID}/control".encode
 PIN_NEOPIXEL = 15
 NUM_LEDS = 8
 
-PIN_RAIN_ADC = 4
-PIN_WATER_ADC = 26
-PIN_SOIL_ADC = 25
+# Analog sensors must use ADC1 (GPIO 32-39): ADC2 does not work while Wi-Fi is on.
+# NOT TESTED ON HARDWARE. Move the wires from the old pins (rain 4, water 26, soil 25)
+# and check SOIL_DRY_ADC and SOIL_WET_ADC again before relying on the readings.
+PIN_RAIN_ADC = 33
+PIN_WATER_ADC = 35
+PIN_SOIL_ADC = 34
 PIN_LIGHT_SENSOR = 13
 
 PIN_PUMP = 5
@@ -33,5 +36,6 @@ PIN_LED_GREEN = 21
 # --- Calibration & Thresholds ---
 SOIL_DRY_ADC = 3800             # Raw ADC reading in dry air
 SOIL_WET_ADC = 1300             # Raw ADC reading in water
+MAX_WATERING_SEC = 10           # Longest pump run accepted from a command
 LOW_MOISTURE_THRESHOLD = 20.0   # Soil moisture trigger threshold (%)
 MAX_WATER_LEVEL_CM = 3.5        # Max calibrated sensor water depth (cm)

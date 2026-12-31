@@ -1,5 +1,5 @@
 services:
-  # 1. TimescaleDB (含 PostgreSQL 時序擴充)
+  # 1. TimescaleDB (PostgreSQL with the time-series extension)
   timescaledb:
     image: timescale/timescaledb:latest-pg15
     container_name: aiot-timescaledb
@@ -9,20 +9,20 @@ services:
       POSTGRES_USER: ${DB_USER}
       POSTGRES_PASSWORD: ${DB_PASSWORD}
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"  # This computer only
     volumes:
       - timescaledb_data:/var/lib/postgresql/data
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql
 
-  # 2. Redis (供 BullMQ 佇列與快取使用)
+  # 2. Redis (BullMQ queue and cache)
   redis:
     image: redis:7-alpine
     container_name: aiot-redis
     restart: always
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"  # This computer only
 
-  # 3. EMQX (企業級 MQTT Broker)
+  # 3. EMQX (MQTT broker)
   emqx:
     image: emqx/emqx:5.3.0
     container_name: aiot-emqx
@@ -30,12 +30,12 @@ services:
     environment:
       - EMQX_DASHBOARD__DEFAULT_PASSWORD=${EMQX_DEFAULT_PASSWORD}
     ports:
-      - "1883:1883"     # MQTT TCP 埠口
-      - "18083:18083"   # EMQX Dashboard 管理後台
+      - "1883:1883"  # MQTT, open to the network so the ESP32 can connect
+      - "127.0.0.1:18083:18083"  # EMQX dashboard, this computer only
     volumes:
       - emqx_data:/opt/emqx/data
 
-  # 4. MinIO (輕量化 S3 物件儲存)
+  # 4. MinIO (S3-compatible object storage)
   minio:
     image: minio/minio:RELEASE.2023-09-04T19-57-37Z
     container_name: aiot-minio
@@ -45,12 +45,12 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
     ports:
-      - "9000:9000"     # S3 API 埠口
-      - "9001:9001"     # MinIO Web 控制台
+      - "127.0.0.1:9000:9000"  # S3 API, this computer only
+      - "127.0.0.1:9001:9001"  # MinIO console, this computer only
     volumes:
-      - minio_data:/data  # 補上持久化 Volume，避免重開容器圖片遺失
+      - minio_data:/data  # Keeps the photos when the container is recreated
 
-  # 5. AI Worker (背景 Redis 佇列處理器)
+  # 5. AI Worker (background Redis queue worker)
   ai-worker:
     build:
       context: ./ai-service
@@ -70,12 +70,14 @@ services:
       - MINIO_ACCESS_KEY=${MINIO_ROOT_USER}
       - MINIO_SECRET_KEY=${MINIO_ROOT_PASSWORD}
       - MINIO_BUCKET=${MINIO_BUCKET}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
     depends_on:
       - redis
       - timescaledb
       - minio
 
-  # 6. AI API (FastAPI 微服務)
+  # 6. AI API (FastAPI service)
   ai-api:
     build:
       context: ./ai-service
@@ -84,22 +86,6 @@ services:
     ports:
       - "8000:8000"
     restart: always
-    environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - DB_HOST=timescaledb
-      - DB_PORT=5432
-      - DB_USER=${DB_USER}
-      - DB_PASSWORD=${DB_PASSWORD}
-      - DB_NAME=${DB_NAME}
-      - MINIO_ENDPOINT=minio:9000
-      - MINIO_ACCESS_KEY=${MINIO_ROOT_USER}
-      - MINIO_SECRET_KEY=${MINIO_ROOT_PASSWORD}
-      - MINIO_BUCKET=${MINIO_BUCKET}
-    depends_on:
-      - redis
-      - timescaledb
-      - minio
 
   # 7. Node.js Backend (Express + Socket.io + MQTT)
   backend:
@@ -119,6 +105,10 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - MQTT_BROKER_URL=mqtt://emqx:1883
+      - PORT=5002
+      - MINIO_PUBLIC_URL=${MINIO_PUBLIC_URL:-http://localhost:9000/plant-images}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
     depends_on:
       - timescaledb
       - redis

@@ -6,3 +6,5 @@ Dockerfile
 docker-compose.yml
 temp_*
 *.log
+# Settings and secrets come from docker-compose.yml
+.env*

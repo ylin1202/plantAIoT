@@ -1,57 +1,66 @@
 import io from 'socket.io-client';
-import React, { useState, useEffect } from 'react';
-import { Camera, RefreshCw, CheckCircle2, AlertCircle } from 'lucide-react';
+import { useState, useEffect, useCallback } from 'react';
+import { Camera, RefreshCw, CheckCircle2, AlertCircle, HelpCircle } from 'lucide-react';
 
 const SOCKET_SERVER_URL = import.meta.env.VITE_SOCKET_SERVER_URL || 'http://localhost:5002';
 const MINIO_ENDPOINT = import.meta.env.VITE_MINIO_ENDPOINT || 'http://localhost:9000';
 const BUCKET_NAME = 'plant-images';
 
+const placeholder = (text) => `data:image/svg+xml,${encodeURIComponent(
+  `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#1e293b"/>` +
+  `<text x="150" y="105" fill="#94a3b8" font-family="sans-serif" font-size="14" text-anchor="middle">${text}</text></svg>`
+)}`;
+
+// Records saved by the previous 4-class model use the last two labels.
+const UNHEALTHY_LABELS = ['Unhealthy', 'Diseased_or_Blight', 'Yellowing_or_Drying'];
+
+// The camera always faces the plant, so Background means the photo itself needs checking.
+const DISPLAY_TEXT = { Background: 'No plant detected, please check the camera or retake' };
+
+const STATUS_STYLES = {
+  healthy: { bg: 'rgba(34, 197, 94, 0.15)', border: 'rgba(34, 197, 94, 0.4)', color: '#4ade80', Icon: CheckCircle2 },
+  unhealthy: { bg: 'rgba(239, 68, 68, 0.15)', border: 'rgba(239, 68, 68, 0.4)', color: '#fca5a5', Icon: AlertCircle },
+  // Uncertain, Unknown and Background: no diagnosis, so no alarm colour.
+  neutral: { bg: 'rgba(148, 163, 184, 0.15)', border: 'rgba(148, 163, 184, 0.4)', color: '#cbd5e1', Icon: HelpCircle },
+};
+
+const getStatusStyle = (diagnosis) => {
+  if (diagnosis === 'Healthy') return STATUS_STYLES.healthy;
+  if (UNHEALTHY_LABELS.includes(diagnosis)) return STATUS_STYLES.unhealthy;
+  return STATUS_STYLES.neutral;
+};
+
+// Fetch recent AI diagnosis records from the backend API
+const loadRecords = async (deviceId) => {
+  const res = await fetch(`${SOCKET_SERVER_URL}/api/ai-analyses?device_id=${deviceId}&limit=3`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+};
+
 export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  // Fetch recent AI diagnosis records from the backend API
-  const fetchAiRecords = async () => {
-    try {
-      let res = await fetch(`${SOCKET_SERVER_URL}/api/ai-analyses?device_id=${deviceId}&limit=3`);
-      if (!res.ok) {
-        res = await fetch(`${SOCKET_SERVER_URL}/api/ai/recent?device_id=${deviceId}&limit=3`);
-      }
-
-      if (res.ok) {
-        const data = await res.json();
-        setRecords(data);
-      }
-    } catch (err) {
-      console.error('Failed to load AI records:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const refresh = useCallback(() => {
+    loadRecords(deviceId)
+      .then(setRecords)
+      .catch((err) => console.error('Failed to load AI records:', err))
+      .finally(() => setLoading(false));
+  }, [deviceId]);
 
   useEffect(() => {
-    fetchAiRecords();
+    refresh();
 
-    // 1. Initialize Socket.IO connection
+    // Results arrive as events. 'connect' also fires after an interruption, to load what was missed.
     const socket = io(SOCKET_SERVER_URL);
-
-    // 2. Refresh records upon receiving real-time AI diagnosis events
-    socket.on('ai_diagnosis_result', (data) => {
-      console.log('[React Gallery] Real-time AI update received, refreshing records...', data);
-      fetchAiRecords();
-    });
-
-    const interval = setInterval(fetchAiRecords, 5000);
-
-    return () => {
-      clearInterval(interval);
-      socket.disconnect();
-    };
-  }, [deviceId]);
+    socket.on('connect', refresh);
+    socket.on('ai_diagnosis_result', refresh);
+    return () => socket.disconnect();
+  }, [refresh]);
 
   // Resolve full image URL with fallbacks for backend endpoints and MinIO S3 storage
   const getImageUrl = (item) => {
-    if (!item) return 'https://via.placeholder.com/300x200?text=No+Data';
+    if (!item) return placeholder('No data');
 
     // 1. Prefer fully qualified HTTP URL (constructed by Backend or Socket)
     const fullUrl = item.processed_image_url || item.raw_image_url || item.image_url;
@@ -66,7 +75,7 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
       return `${MINIO_ENDPOINT}/${BUCKET_NAME}/${imgPath}`;
     }
 
-    return 'https://via.placeholder.com/300x200?text=No+Image';
+    return placeholder('No image');
   };
 
   // Safely parse JSON detections array
@@ -75,7 +84,7 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
     if (typeof detectionsData === 'string') {
       try {
         return JSON.parse(detectionsData);
-      } catch (e) {
+      } catch {
         return [];
       }
     }
@@ -101,7 +110,7 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
           Dual-Engine Multimodal Diagnostics
         </h3>
         <button 
-          onClick={fetchAiRecords}
+          onClick={refresh}
           style={{ 
             display: 'flex', 
             alignItems: 'center', 
@@ -126,16 +135,16 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
         </div>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '20px' }}>
-          {displayRecords.map((item, idx) => {
+          {displayRecords.map((item) => {
             const imageUrl = getImageUrl(item);
             const detections = parseDetections(item.detections);
             const mainDetection = detections[0] || {};
             
-            const diagResult = mainDetection.diagnosis || mainDetection.label || 'Healthy';
-            const isHealthy = diagResult === 'Healthy';
+            const diagResult = mainDetection.diagnosis || mainDetection.label || 'Unknown';
+            const { Icon: StatusIcon, ...statusStyle } = getStatusStyle(diagResult);
 
             return (
-              <div key={idx} style={{ backgroundColor: '#0f172a', borderRadius: '10px', overflow: 'hidden', border: '1px solid #334155' }}>
+              <div key={`${item.device_id}-${item.time}`} style={{ backgroundColor: '#0f172a', borderRadius: '10px', overflow: 'hidden', border: '1px solid #334155' }}>
                 <div style={{ position: 'relative', width: '100%', height: '190px', backgroundColor: '#000' }}>
                   <img 
                     src={imageUrl} 
@@ -143,7 +152,7 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
                     style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                     onError={(e) => {
                       console.error("Image load failed:", imageUrl);
-                      e.target.src = 'https://via.placeholder.com/300x200?text=MinIO+Load+Error';
+                      e.target.src = placeholder('Image could not be loaded');
                     }}
                   />
                   <span style={{ 
@@ -170,28 +179,28 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
                   </div>
 
                   <div style={{ fontSize: '14px', color: '#f8fafc' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '6px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginTop: '6px' }}>
                       <span style={{ color: '#94a3b8', fontSize: '13px' }}>Diagnosis:</span>
                       <span style={{ 
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: '4px',
-                        backgroundColor: isHealthy ? 'rgba(34, 197, 94, 0.15)' : 'rgba(239, 68, 68, 0.15)', 
-                        border: `1px solid ${isHealthy ? 'rgba(34, 197, 94, 0.4)' : 'rgba(239, 68, 68, 0.4)'}`,
-                        color: isHealthy ? '#4ade80' : '#fca5a5', 
+                        backgroundColor: statusStyle.bg,
+                        border: `1px solid ${statusStyle.border}`,
+                        color: statusStyle.color,
                         padding: '3px 8px', 
                         borderRadius: '6px', 
                         fontSize: '12px', 
                         fontWeight: '600' 
                       }}>
-                        {isHealthy ? <CheckCircle2 size={12} /> : <AlertCircle size={12} />}
-                        {diagResult}
+                        <StatusIcon size={12} style={{ flexShrink: 0 }} />
+                        {DISPLAY_TEXT[diagResult] || diagResult}
                       </span>
                     </div>
 
-                    {mainDetection.action_required && mainDetection.action_required !== 'NORMAL' && (
+                    {mainDetection.action_required === 'INSPECT_PLANT' && (
                       <div style={{ marginTop: '8px', fontSize: '12px', color: '#fbbf24', backgroundColor: 'rgba(251, 191, 36, 0.1)', padding: '4px 8px', borderRadius: '4px', border: '1px dashed rgba(251, 191, 36, 0.3)' }}>
-                        Recommended Action: <strong>{mainDetection.action_required}</strong>
+                        Recommended Action: <strong>Inspect plant</strong>
                       </div>
                     )}
                   </div>

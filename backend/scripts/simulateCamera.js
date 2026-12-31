@@ -89,6 +89,7 @@ async function getNextSampleImage() {
     return defaultSamplePath;
   }
 
+  fs.mkdirSync(ASSETS_FOLDER, { recursive: true }); // not in Git, so missing in a fresh clone
   return await downloadFallbackImage(defaultSamplePath);
 }
 
@@ -98,6 +99,11 @@ async function triggerCameraAndAI() {
     const exists = await minioClient.bucketExists(BUCKET_NAME);
     if (!exists) {
       await minioClient.makeBucket(BUCKET_NAME);
+      // The dashboard loads photos straight from MinIO, so they must be readable without a login
+      await minioClient.setBucketPolicy(BUCKET_NAME, JSON.stringify({
+        Version: '2012-10-17',
+        Statement: [{ Effect: 'Allow', Principal: { AWS: ['*'] }, Action: ['s3:GetObject'], Resource: [`arn:aws:s3:::${BUCKET_NAME}/*`] }],
+      }));
       console.log(`[MinIO] Initialized S3 bucket: ${BUCKET_NAME}`);
     }
 
