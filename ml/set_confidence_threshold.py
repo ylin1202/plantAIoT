@@ -1,7 +1,7 @@
 """Change the "Uncertain" threshold stored in an exported photo model. The network itself is not modified.
 
 Usage, from the project root (needs `pip install onnx`):
-    python ml/set_confidence_threshold.py ai-service/best.onnx 0.66
+    python ml/set_confidence_threshold.py ai-service/best.onnx 0.62
 """
 import sys
 
