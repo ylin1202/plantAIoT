@@ -1,5 +1,6 @@
 const axios = require('axios');
 require('dotenv').config();
+const { startCooldown } = require('./cooldown');
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
@@ -10,9 +11,12 @@ if (!BOT_TOKEN || !CHAT_ID) {
 
 const TELEGRAM_API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 
-// Alert cooldown tracking to prevent notification spamming
-let lastAlertTime = 0;
-const ALERT_COOLDOWN_MS = 60000; // Cooldown duration: 1 minute
+// Minimum time between two alerts of the same type for the same device
+const ALERT_COOLDOWN_MS = {
+    low_soil: 60 * 1000,
+    low_water: 30 * 60 * 1000,
+    unknown_water: 30 * 60 * 1000,
+};
 
 // 1. Dispatch text messages
 async function sendTelegramMessage(text) {
@@ -60,33 +64,47 @@ async function registerBotCommands() {
     }
 }
 
-// 4. Evaluate telemetry thresholds and trigger automated anomaly alerts
-function checkAndTriggerAlert(telemetry) {
-    const now = Date.now();
-    if (now - lastAlertTime < ALERT_COOLDOWN_MS) return;
+// 4. Alerts, limited per device and type by a cooldown in Redis
+function startAlertCooldown(redis, type, deviceId) {
+    return startCooldown(redis, `alert:cooldown:${type}:${deviceId}`, ALERT_COOLDOWN_MS[type]);
+}
 
+async function sendAlertOnce(redis, type, deviceId, text) {
+    if (await startAlertCooldown(redis, type, deviceId)) sendTelegramMessage(text);
+}
+
+async function checkAndTriggerAlert(telemetry, redis) {
     const { soil_moisture, water_level, device_id } = telemetry;
-    let alertMessages = [];
+    const alertMessages = [];
 
-    if (soil_moisture < 20.0) {
+    if (Number.isFinite(soil_moisture) && soil_moisture < 20.0 && await startAlertCooldown(redis, 'low_soil', device_id)) {
         alertMessages.push(`*Low Soil Moisture Alert!*\nDevice: \`${device_id}\`\nCurrent moisture: *${soil_moisture}%* (Threshold: 20%)`);
     }
 
-    if (water_level < 5.0) {
+    if (Number.isFinite(water_level) && water_level <= 5.0 && await startAlertCooldown(redis, 'low_water', device_id)) {
         alertMessages.push(`*Low Water Tank Alert!*\nDevice: \`${device_id}\`\nWater level: *${water_level}%*. Refill to prevent dry running!`);
     }
 
     if (alertMessages.length > 0) {
-        lastAlertTime = now;
-        const fullText = alertMessages.join('\n\n') + '\n\n Tip: Tap `/water` to trigger remote watering.';
-        sendTelegramMessage(fullText);
+        sendTelegramMessage(alertMessages.join('\n\n') + '\n\n Tip: Tap `/water` to trigger remote watering.');
         console.log(`📱 [Telegram Bot] Anomaly alert dispatched to subscriber.`);
+    }
+}
+
+// Reply to /water. requestWatering is requestManualWatering() from automationEngine.js.
+async function handleWaterCommand(requestWatering) {
+    try {
+        const result = await requestWatering({ device_id: 'esp32_plant_01', source: 'TELEGRAM' });
+        await sendTelegramMessage(`${result.triggered ? '💦' : '🚫'} ${result.message}`);
+    } catch (err) {
+        console.error('[Telegram Bot] Watering failed:', err.message);
+        await sendTelegramMessage('🚫 Watering failed. The pump was not started.');
     }
 }
 
 // 5. Telegram Bot long-polling command listener
 let lastUpdateId = 0;
-function initBotPolling(dbPool, mqttClient) {
+function initBotPolling(dbPool, mqttClient, requestWatering) {
     if (!BOT_TOKEN) return;
 
     // Automatically register command menu on initialization
@@ -135,24 +153,7 @@ function initBotPolling(dbPool, mqttClient) {
                 }
                 // Command 2: /water - Trigger remote pump actuation
                 else if (command === '/water') {
-                    const dbRes = await dbPool.query(
-                        `SELECT water_level FROM sensor_telemetry WHERE device_id = 'esp32_plant_01' ORDER BY time DESC LIMIT 1`
-                    );
-                    const waterLevel = dbRes.rows[0]?.water_level ?? 100;
-
-                    if (waterLevel <= 5) {
-                        await sendTelegramMessage('*Water Tank Low (<=5%)*! Action rejected to prevent dry running.');
-                    } else {
-                        const controlTopic = `tenants/demo_tenant/devices/esp32_plant_01/control`;
-                        mqttClient.publish(controlTopic, JSON.stringify({ action: 'PUMP_ON', duration_sec: 3 }));
-
-                        await dbPool.query(
-                            `INSERT INTO actuation_logs (device_id, action_type, duration_sec, status) VALUES ($1, $2, $3, $4)`,
-                            ['esp32_plant_01', 'TELEGRAM_WATER', 3, 'SUCCESS']
-                        );
-
-                        await sendTelegramMessage('💦 *Watering command sent!* (Pump active for 3 seconds)');
-                    }
+                    await handleWaterCommand(requestWatering);
                 }
                 // Command 3: /photo - Trigger camera capture & AI analysis pipeline
                 else if (command === '/photo') {
@@ -187,6 +188,8 @@ function initBotPolling(dbPool, mqttClient) {
 
 module.exports = {
     checkAndTriggerAlert,
+    sendAlertOnce,
+    handleWaterCommand,
     initBotPolling,
     sendTelegramMessage,
     sendTelegramPhoto

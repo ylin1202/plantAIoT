@@ -2,10 +2,16 @@ import time
 import json
 import dht
 import neopixel
+import ntptime
 from machine import Pin, SoftI2C, ADC, PWM
 from ssd1306 import SSD1306_I2C
 from umqttsimple import MQTTClient
 import config
+
+# time.time() counts from 2000 on the ESP32, but the backend expects Unix time (from 1970).
+UNIX_OFFSET_SEC = 946684800 if time.gmtime(0)[0] == 2000 else 0
+CLOCK_SYNC_INTERVAL_SEC = 6 * 3600
+CLOCK_RETRY_INTERVAL_SEC = 600
 
 class PlantNode:
     """ESP32 Intelligent Plant Monitoring Edge Node."""
@@ -16,9 +22,12 @@ class PlantNode:
         self.water_cooldown_sec = 300  # 5 minutes cooldown to prevent over-watering
         self.last_reconnect_attempt = 0
         self.reconnect_interval_sec = 10
+        self.clock_is_set = False
+        self.next_clock_sync = 0
         self.mqtt_client = None
 
         self._init_hardware()
+        self._sync_clock()
         self._init_mqtt()
 
     def _init_hardware(self):
@@ -64,6 +73,24 @@ class PlantNode:
             print("[PlantNode Warning] MQTT connection failed, running in standalone mode:", e)
             self.mqtt_client = None
 
+    def _sync_clock(self):
+        """Set the clock over the network (NTP) and repeat it regularly, because it drifts."""
+        before = time.time()
+        if before < self.next_clock_sync:
+            return
+        try:
+            ntptime.settime()
+            self.clock_is_set = True
+            # Keep the running cooldowns correct when the clock jumps.
+            jump = time.time() - before
+            if self.last_water_time:
+                self.last_water_time += jump
+            self.last_reconnect_attempt += jump
+            self.next_clock_sync = time.time() + CLOCK_SYNC_INTERVAL_SEC
+        except Exception as e:
+            print("[PlantNode Warning] Clock sync failed:", e)
+            self.next_clock_sync = time.time() + CLOCK_RETRY_INTERVAL_SEC
+
     def _check_and_reconnect_mqtt(self):
         """Handle non-blocking auto-reconnect logic if broker disconnects."""
         now = time.time()
@@ -79,7 +106,7 @@ class PlantNode:
             print(f"⚡ [ESP32 Command Received]: {payload}")
             
             if payload.get("action") in ["PUMP_ON", "WATER", "PUMP_WATER"]:
-                duration = payload.get("duration_sec", 3)
+                duration = max(1, min(config.MAX_WATERING_SEC, int(payload.get("duration_sec", 3))))
                 self.trigger_watering(duration_sec=duration)
         except Exception as e:
             print("[ESP32 Error] Failed to parse control payload:", e)
@@ -112,16 +139,19 @@ class PlantNode:
         
         light_lux = 500 if self.light_sensor.value() == 0 else 0
 
-        return {
+        data = {
             "device_id": self.device_id,
             "soil_moisture": soil_pct,
             "temperature": temp,
             "humidity": humid,
             "light_lux": light_lux,
             "water_level": water_pct,
-            "water_level_cm": round(water_cm, 2),
-            "timestamp": time.time()
+            "water_level_cm": round(water_cm, 2)
         }
+        # Unix time in milliseconds. Without a correct clock, the backend uses the arrival time.
+        if self.clock_is_set:
+            data["timestamp"] = int(time.time() + UNIX_OFFSET_SEC) * 1000
+        return data
 
     # ------------------ Actuation & Hardware Protection ------------------
     def trigger_buzzer(self):
@@ -179,6 +209,8 @@ class PlantNode:
         
         while True:
             try:
+                self._sync_clock()
+
                 # 1. Manage MQTT connection & process incoming commands
                 if self.mqtt_client:
                     self.mqtt_client.check_msg()

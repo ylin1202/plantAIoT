@@ -1,7 +1,6 @@
 const { Queue, Worker } = require('bullmq');
 const Redis = require('ioredis');
-// Import automated rule engine
-const { processAutomationRules } = require('./automationEngine');
+const { processTelemetry } = require('./telemetry');
 
 // Initialize Redis connection
 const redisConnection = new Redis({
@@ -14,52 +13,12 @@ const redisConnection = new Redis({
 const telemetryQueue = new Queue('telemetryQueue', { connection: redisConnection });
 
 // Initialize Worker to ingest queue tasks and persist to TimescaleDB
-// Accepts mqttClient parameter to allow rule engine to dispatch control commands
-const initTelemetryWorker = (dbPool, io, mqttClient) => {
+// deps: { db, io, mqtt, redis }, used by the rule engine to dispatch control commands
+const initTelemetryWorker = (deps) => {
   const worker = new Worker(
     'telemetryQueue',
-    async (job) => {
-      const payload = job.data;
-      const { device_id, timestamp, soil_moisture, temperature, humidity, light_lux, water_level } = payload;
-      const recordTime = timestamp ? new Date(timestamp) : new Date();
-
-      // Persist record into TimescaleDB
-      const query = `
-        INSERT INTO sensor_telemetry (time, device_id, soil_moisture, temperature, humidity, light_lux, water_level)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
-        ON CONFLICT (time, device_id) DO NOTHING;
-      `;
-
-      await dbPool.query(query, [
-        recordTime,
-        device_id,
-        soil_moisture,
-        temperature,
-        humidity,
-        light_lux,
-        water_level,
-      ]);
-
-      // Broadcast telemetry updates in real-time via Socket.IO to React dashboard
-      if (io) {
-        io.emit('telemetry_update', {
-          time: recordTime,
-          device_id,
-          soil_moisture,
-          temperature,
-          humidity,
-          light_lux,
-          water_level,
-        });
-      }
-
-      // Evaluate background automation rules (soil moisture thresholds, dry-run protection, auto-watering)
-      if (mqttClient) {
-        await processAutomationRules(payload, dbPool, mqttClient);
-      }
-
-      return { status: 'processed', device_id, timestamp: recordTime };
-    },
+    // job.timestamp is when the message was queued, i.e. received
+    (job) => processTelemetry(job.data, job.timestamp, deps),
     {
       connection: redisConnection,
       concurrency: 5, // Traffic shaping: limit parallel writes to 5 workers to smooth peak loads

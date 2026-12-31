@@ -13,3 +13,5 @@ temp_*
 *.jpg
 *.jpeg
 *.png
+# Settings and secrets come from docker-compose.yml
+.env*

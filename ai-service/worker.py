@@ -1,18 +1,42 @@
+import hashlib
 import os
 import json
+import tempfile
 import time
+from contextlib import closing
 import redis
 import psycopg2
 import requests
 from dotenv import load_dotenv
 from minio import Minio
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from engine import PlantAIEngine
 
 load_dotenv()
 
+QUEUE = 'bull:aiVisionQueue:wait'
+OTHER_QUEUES = ('aiVisionQueue', 'bull:aiQueue:wait')   # older names, still read
+PROCESSING = 'ai:vision:processing'      # tasks that have been taken but not finished
+ATTEMPTS = 'ai:vision:attempts'          # hash: task id -> number of times it was taken
+DEAD = 'ai:vision:dead'                  # tasks that were given up, unchanged
+DEAD_REASONS = 'ai:vision:dead:reasons'  # hash: task id -> why and when
+MAX_ATTEMPTS = 3
+RETRY_DELAYS_SEC = (2, 10)
+
+
+class InvalidTask(Exception):
+    """The task itself is wrong, so trying again cannot help."""
+
+
 class PlantAIWorker:
-    """Asynchronous Redis queue listener and background AI diagnostic worker."""
+    """Asynchronous Redis queue listener and background AI diagnostic worker.
+
+    A task stays in PROCESSING until it is finished, so a crash cannot lose it: the next
+    start puts it back in the queue. A task can therefore run twice, but never zero times.
+    Run only one worker, because a starting worker takes back everything in PROCESSING.
+    """
 
     def __init__(self):
         print("[AI Worker] Initializing PlantAIEngine...", flush=True)
@@ -36,7 +60,9 @@ class PlantAIWorker:
             host=host,
             port=port,
             db=0,
-            socket_timeout=5.0
+            socket_timeout=5.0,
+            # An automatic retry of BLMOVE could take a second task and leave the first one behind.
+            retry=Retry(NoBackoff(), 0)
         )
 
     def _init_minio(self):
@@ -115,66 +141,48 @@ class PlantAIWorker:
             print(f"[AI Worker] Failed to query telemetry, falling back to defaults: {e}", flush=True)
         return soil, temp, hum
 
-    def save_analysis_to_db(self, device_id, image_name, processed_image_name, res):
-        """Persist visual inference results and telemetry analysis into TimescaleDB."""
-        try:
-            conn = self.get_db_connection()
-            cur = conn.cursor()
-
-            detections = [{
-                "diagnosis": res["diagnosis"],
-                "health_score": res["health_score"],
-                "action_required": res["action_required"]
-            }]
-            insert_query = """
+    def save_analysis_to_db(self, device_id, image_name, processed_image_name, res, attempt=1):
+        """Persist the result. Raises on failure, so that the task is tried again."""
+        detections = [{
+            "diagnosis": res["diagnosis"],
+            "health_score": res["health_score"],
+            "action_required": res["action_required"]
+        }]
+        with closing(self.get_db_connection()) as conn, conn, conn.cursor() as cur:
+            if attempt > 1:   # an earlier attempt may have stopped just after saving
+                cur.execute("SELECT 1 FROM ai_image_analyses WHERE device_id = %s AND raw_image_path = %s LIMIT 1;",
+                            (device_id, image_name))
+                if cur.fetchone():
+                    return
+            cur.execute("""
                 INSERT INTO ai_image_analyses (time, device_id, raw_image_path, processed_image_path, detections)
                 VALUES (NOW(), %s, %s, %s, %s);
-            """
-            cur.execute(insert_query, (device_id, image_name, processed_image_name, json.dumps(detections)))
-            conn.commit()
-            cur.close()
-            conn.close()
-            print(f"[AI Worker] Analysis persisted to TimescaleDB successfully. (Device: {device_id})", flush=True)
-        except Exception as db_write_err:
-            print(f"[AI Worker] Failed to write analysis to TimescaleDB: {db_write_err}", flush=True)
+            """, (device_id, image_name, processed_image_name, json.dumps(detections)))
+        print(f"[AI Worker] Analysis persisted to TimescaleDB successfully. (Device: {device_id})", flush=True)
 
-    def process_task(self, job_data_str):
-        """Execute complete inference pipeline: fetch image -> infer -> persist DB -> broadcast -> notify."""
-        local_input = None
+    def process_task(self, job_data_str, attempt=1):
+        """Fetch image -> infer -> persist -> broadcast -> notify. Raises if the result was not saved."""
         try:
             payload = json.loads(job_data_str)
             data = payload.get('data', payload)
-
             device_id = data.get('device_id', 'esp32_plant_01')
             image_name = data.get('image_name')
+        except (ValueError, AttributeError) as e:
+            raise InvalidTask(f"not a valid task: {e}") from e
+        if not image_name or not isinstance(image_name, str):
+            raise InvalidTask("image_name is missing")
 
-            if not image_name:
-                return
+        print(f"[AI Worker] Processing task: {image_name} (Device: {device_id})", flush=True)
 
-            print(f"[AI Worker] Processing task: {image_name} (Device: {device_id})", flush=True)
-
-            local_input = f"./temp_{image_name}"
-            bucket_name = os.getenv('MINIO_BUCKET', 'plant-images')
-
-            # Fetch source image from MinIO S3 storage with retry logic
-            download_success = False
-            for _ in range(3):
-                try:
-                    self.minio_client.fget_object(bucket_name, image_name, local_input)
-                    download_success = True
-                    break
-                except Exception:
-                    time.sleep(0.5)
-
-            if not download_success or not os.path.exists(local_input):
-                print(f"[AI Worker] Failed to download image from MinIO: {image_name}", flush=True)
-                return
+        with tempfile.TemporaryDirectory() as folder:
+            local_input = os.path.join(folder, 'image' + (os.path.splitext(image_name)[1] or '.jpg'))
+            self.minio_client.fget_object(os.getenv('MINIO_BUCKET', 'plant-images'), image_name, local_input)
 
             soil, temp, hum = self.fetch_latest_telemetry(device_id)
             res = self.ai_engine.predict(local_input, soil, temp, hum)
 
             # Persist results into TimescaleDB
-            self.save_analysis_to_db(device_id, image_name, image_name, res)
+            self.save_analysis_to_db(device_id, image_name, image_name, res, attempt)
 
             # Broadcast updates via Redis Pub/Sub for frontend real-time refresh.
             self.notify_backend_socket(device_id, image_name, res)
@@ -194,31 +202,76 @@ class PlantAIWorker:
             )
             self.send_telegram_photo(local_input, caption)
 
+    # ------------------ Queue ------------------
+    def take(self, timeout=2):
+        """Move the next task to PROCESSING in one step. Returns None if there is none."""
+        for queue in OTHER_QUEUES:
+            job = self.redis_client.lmove(queue, PROCESSING, 'LEFT', 'RIGHT')
+            if job is not None:
+                return job
+        return self.redis_client.blmove(QUEUE, PROCESSING, timeout, 'LEFT', 'RIGHT')
+
+    def recover(self):
+        """Put unfinished tasks back at the front of the queue, in their old order."""
+        count = 0
+        while self.redis_client.lmove(PROCESSING, QUEUE, 'RIGHT', 'LEFT') is not None:
+            count += 1
+        if count:
+            print(f"[AI Worker] Recovered {count} unfinished task(s).", flush=True)
+
+    def _finish(self, job, job_id, dead_reason=None):
+        """Remove a task from PROCESSING, and keep it in DEAD if it failed for good."""
+        with self.redis_client.pipeline(transaction=True) as pipe:
+            pipe.lrem(PROCESSING, 1, job)
+            pipe.hdel(ATTEMPTS, job_id)
+            if dead_reason:
+                pipe.rpush(DEAD, job)
+                pipe.hset(DEAD_REASONS, job_id, json.dumps(
+                    {"error": dead_reason, "failed_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}))
+            pipe.execute()
+        if dead_reason:
+            print(f"[AI Worker] Task moved to {DEAD}: {dead_reason}", flush=True)
+
+    def handle(self, job):
+        """Run one task from PROCESSING: finish it, queue it again, or move it to DEAD."""
+        job_id = hashlib.sha1(job).hexdigest()
+        # Counted before the work starts, so a task that crashes the worker is also limited.
+        attempt = self.redis_client.hincrby(ATTEMPTS, job_id, 1)
+        if attempt > MAX_ATTEMPTS:
+            return self._finish(job, job_id, "the worker stopped every time it ran this task")
+        try:
+            self.process_task(job.decode('utf-8', errors='replace'), attempt)
+        except InvalidTask as e:
+            return self._finish(job, job_id, str(e))
         except Exception as e:
-            print(f"[AI Worker] Task execution failed: {str(e)}", flush=True)
-        finally:
-            if local_input and os.path.exists(local_input):
-                try:
-                    os.remove(local_input)
-                except Exception:
-                    pass
+            print(f"[AI Worker] Attempt {attempt} of {MAX_ATTEMPTS} failed: {e}", flush=True)
+            if attempt >= MAX_ATTEMPTS:
+                return self._finish(job, job_id, f"{type(e).__name__}: {e}")
+            time.sleep(RETRY_DELAYS_SEC[attempt - 1])
+            with self.redis_client.pipeline(transaction=True) as pipe:
+                pipe.lrem(PROCESSING, 1, job)
+                pipe.rpush(QUEUE, job)
+                pipe.execute()
+            return
+        self._finish(job, job_id)
 
     def start(self):
-        """Start blocking polling loop on Redis Bull queues."""
+        """Process tasks until the program is stopped."""
         print("[AI Worker] Background queue listener running. Waiting for tasks...", flush=True)
+        needs_recovery = True
         while True:
             try:
-                task = self.redis_client.blpop(['bull:aiVisionQueue:wait', 'aiVisionQueue', 'bull:aiQueue:wait'], timeout=2)
-                if task and len(task) > 1 and task[1] is not None:
-                    job_raw = task[1].decode('utf-8')
-                    print(f"[AI Worker] Task received (Queue: {task[0].decode('utf-8')})", flush=True)
-                    self.process_task(job_raw)
-            except redis.exceptions.TimeoutError:
-                pass
-            except Exception as e:
-                if "Timeout reading from socket" not in str(e) and "timed out" not in str(e):
-                    print(f"[AI Worker Error] Queue polling exception: {str(e)}", flush=True)
-            time.sleep(0.1)
+                if needs_recovery:
+                    self.recover()
+                    needs_recovery = False
+                job = self.take()
+                if job is not None:
+                    self.handle(job)
+            except redis.exceptions.RedisError as e:
+                # The reply may have been lost after a task was moved, so check PROCESSING again.
+                needs_recovery = True
+                print(f"[AI Worker Error] Redis: {e}", flush=True)
+                time.sleep(1)
 
 
 if __name__ == '__main__':

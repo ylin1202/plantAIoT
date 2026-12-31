@@ -70,7 +70,7 @@ This project is a full-stack, Edge-to-Cloud AIoT plant monitoring platform. The 
              | FastAPI AI Microservice   |                  | TimescaleDB                |
              |---------------------------|                  | sensor_telemetry           |
              | • REST Prediction API     |                  | (30-day retention)         |
-             | • Background Queue Worker |                  +-------------+--------------+
+             | • Queue Worker            |                  +-------------+--------------+
              | • YOLOv8-cls (ONNX)       |                                |
              | • XGBoost Health Scoring  |                                v
              | • Decision Engine         |                  +----------------------------+
@@ -124,7 +124,7 @@ MinIO
 Redis list (bull:aiVisionQueue:wait)
   │
   ▼
-FastAPI worker (YOLOv8-cls + XGBoost)
+ai-worker (YOLOv8-cls + XGBoost)
   │
   ▼
 TimescaleDB (ai_image_analyses)
@@ -259,7 +259,8 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 ### Distributed Load-Leveling & Asynchronous Tasks
 
 * **BullMQ traffic leveling (`queue.js`)**: High-frequency sensor telemetry reported via MQTT is enqueued into a Redis-backed BullMQ queue; by limiting worker concurrency (Concurrency: 5), traffic leveling smooths out batch writes into the TimescaleDB time-series database.
-* **FastAPI dual-mode service architecture (`main.py`)**: Provides a synchronous `/api/v1/predict` low-latency inference endpoint for real-time diagnosis needs, while a background daemon thread listens to a plain Redis list (`bull:aiVisionQueue:wait`, not a BullMQ-managed queue) and asynchronously consumes MinIO S3 images to complete end-to-end batch inference.
+* **Separate photo API and worker (`main.py`, `worker.py`)**: `ai-api` only answers `/api/v1/predict`. `ai-worker` is the only reader of the photo queue, a plain Redis list (`bull:aiVisionQueue:wait`, not a BullMQ-managed queue).
+* **No lost photo tasks (`worker.py`)**: `BLMOVE` keeps a task in `ai:vision:processing` until it is finished, and a restarted worker takes unfinished tasks back. A task is tried up to 3 times and then moved to `ai:vision:dead`, with the reason in `ai:vision:dead:reasons`. After a crash a task can run twice, so a Telegram message may be repeated. Run only one `ai-worker`.
 * **Telegram bidirectional interaction gateway (`telegram.js`)**: Polls `getUpdates` every 2 seconds to receive `/status`, `/water`, `/photo` remote control commands, and automatically dispatches image/text alert notifications when sensor data is abnormal or an AI visual diagnosis completes.
 
 ### TimescaleDB Time-Series Architecture
@@ -276,23 +277,28 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 
 ### Closed-Loop Care Decision Architecture
 
-* **Rule-based automated irrigation (`automationEngine.js`)**: The backend automation rule engine evaluates soil moisture against a 20% threshold upon receiving real-time sensor telemetry, then calls `attemptWatering()` (see below) before dispatching an MQTT `PUMP_ON` command.
+* **Rule-based automated irrigation (`automationEngine.js`)**: The backend evaluates soil moisture against a 20% threshold for each live reading, then calls `attemptWatering()` (see below) before dispatching an MQTT `PUMP_ON` command.
+* **Old readings are only stored (`telemetry.js`)**: Readings older than 30 seconds, or marked `is_backfill`, are written to the database but do not reach the live dashboard, the alerts or the pump.
 * **Photo diagnosis is advisory (`engine.py` → `server.js`)**: An `Unhealthy` photo produces `INSPECT_PLANT`. The result is relayed over Redis Pub/Sub (`ai_diagnosis_channel`) to the dashboard and is never routed to the pump.
-* **Cooldown & dry-run safety (`automationEngine.js: attemptWatering()`)**: Enforces a 5-minute cooldown (in-memory) and requires the water tank level to be above 5% before dispatching a pump command. Dispatched and low-water-rejected attempts are logged to `actuation_logs`; attempts skipped by the cooldown are not.
+* **One path to the pump (`automationEngine.js: attemptWatering()`)**: The automatic rule, the dashboard and Telegram `/water` share the same checks. The water level must be known and above 5% (for manual requests, from the last 5 minutes), the duration must be a whole number from 1 to 10 seconds, and MQTT must be connected. Each device has its own 5-minute cooldown in Redis, which also applies to manual watering and survives a backend restart. Commands and water-level refusals are logged to `actuation_logs`; other refusals are not.
+* **Alert cooldown (`telegram.js`)**: A low or unknown water level is reported at most once every 30 minutes per device, and dry soil at most once per minute.
 
 ### Edge Hardware Protection & Micro-Firmware
 
 * **Hardware-level dry-run protection interlock**: When the water level is below a safe threshold, the hardware forcibly refuses to activate the pump relay and triggers a buzzer alarm, preventing the motor from running dry and burning out.
 * **Firmware communication & sensor integration**: Uses MicroPython to integrate analog sensors (ADC soil moisture, water tank level), DHT11 temperature/humidity, an SSD1306 OLED screen, and a NeoPixel status light, with automatic MQTT reconnection on network disconnection.
+* **Clock (`plant_node.py`)**: The ESP32 sets its clock over NTP and sends Unix time in milliseconds. Without a correct clock it sends no timestamp, and the backend uses the arrival time. The backend also accepts seconds from older firmware.
+
+> **Not tested on hardware:** the analog sensors were moved from ADC2 to ADC1 pins, because ADC2 does not work while Wi-Fi is on. Before flashing this version, move the wires: soil 25 → 34, water level 26 → 35, rain 4 → 33. Then check the soil calibration values in `config.py` again.
 
 ## Repository Structure
 
 ```
 ├── ai-service/                   # Multi-modal AI microservice
 │   ├── engine.py                 # PlantAIEngine (ONNX + XGBoost dual-engine inference)
-│   ├── main.py                   # FastAPI REST server & background worker thread
-│   ├── worker.py                 # Redis queue consumer & MinIO image processing
-│   ├── tests/                    # Unit tests for the inference engine
+│   ├── main.py                   # FastAPI REST server
+│   ├── worker.py                 # Photo queue: retries, dead letters & MinIO image processing
+│   ├── tests/                    # Tests for the inference engine and the queue worker
 │   ├── best.onnx                 # Photo model (not in Git; see Model files)
 │   ├── tabular_health_scorer.joblib # Health scoring model (not in Git; see Model files)
 │   ├── Dockerfile                # AI microservice Docker build file
@@ -305,13 +311,17 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 │   │   ├── simulateBackfill.js   # Disconnection backfill time-series data generation script
 │   │   └── testBackfill.js       # Traffic-leveling stress test script
 │   ├── src/                      # Backend core modules
-│   │   ├── automationEngine.js   # Automation decision matrix & dry-run protection rule engine
+│   │   ├── automationEngine.js   # Watering checks (attemptWatering) & automatic rule
+│   │   ├── cooldown.js           # Cooldowns stored in Redis
 │   │   ├── queue.js              # BullMQ write queue & leveling worker
 │   │   ├── server.js             # Express API, Socket.IO & MQTT coordinator
-│   │   └── telegram.js           # Telegram bot command parsing & notification dispatch
+│   │   ├── telegram.js           # Telegram bot command parsing & notification dispatch
+│   │   └── telemetry.js          # Timestamps, storage & live/old decision for readings
+│   ├── test/                     # Backend and Docker configuration tests
 │   ├── Dockerfile                # Backend Docker build file
 │   └── package.json
 ├── firmware/
+│   ├── tests/                    # Firmware logic tests with simulated hardware
 │   └── esp32_plant_node/         # ESP32 MicroPython edge firmware
 │       ├── boot.py               # Network initialization & Wi-Fi connection lifecycle
 │       ├── config.py             # Pin definitions, threshold constants & MQTT settings
@@ -363,16 +373,13 @@ Run from the project root. `-n` keeps any `.env` file you already have.
 
 ```bash
 cp -n .env.example .env
-cp -n ai-service/.env.example ai-service/.env
-cp -n backend/.env.example backend/.env
-cp -n frontend/.env.example frontend/.env
 ```
 
-* **`.env`** (project root) sets the database, MinIO, EMQX and dashboard values for Docker Compose. Change the example passwords here. `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` must match `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD`.
-* **`ai-service/.env`** and **`backend/.env`**: to use Telegram, set the same `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in both. Leave them empty to turn it off.
-* **`frontend/.env`** is only used when running the frontend outside Docker.
+This one file configures all containers. Change the example passwords. `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` must match `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD`. To use Telegram, set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`; leave them empty to turn it off.
 
-The service `.env` files are copied into the Docker images, so rebuild after changing them and do not publish images that contain real tokens.
+The `.env` files in `ai-service/`, `backend/` and `frontend/` are only for running a service outside Docker (copy the `.env.example` next to them). They are not copied into the images.
+
+Images built before this change contain those files. Rebuild them, delete the old ones, and never publish them. If one was already shared, replace the Telegram token and the passwords.
 
 **3. Start all microservice containers**
 
@@ -409,7 +416,17 @@ node backend/scripts/simulateBackfill.js
 ## Tests
 
 ```bash
-cd ai-service && python -m unittest discover tests
+(cd ai-service && python -m unittest discover tests)
+(cd backend && npm install && npm test)
+python -m unittest discover firmware/tests
+```
+
+The first two need `redis-server` on your machine. They start a private one and do not touch the app's Redis. No test sends Telegram messages.
+
+To run a photo task from the dead-letter list again:
+
+```bash
+docker exec aiot-redis redis-cli LMOVE ai:vision:dead bull:aiVisionQueue:wait LEFT RIGHT
 ```
 
 ## Protocols & API Reference
@@ -418,7 +435,7 @@ cd ai-service && python -m unittest discover tests
 
 * `GET /api/telemetry/recent?device_id=...`: Get the latest 50 sensor data records.
 * `GET /api/ai-analyses?limit=...`: Get the latest AI image diagnosis records and MinIO image links.
-* `POST /api/control/water`: Perform dry-run protection validation and send an MQTT watering command.
+* `POST /api/control/water`: Water a device (`device_id`, `duration_sec` from 1 to 10). Refusals return a `reason`: `invalid_duration` or `low_water` (400), `unknown_water` (409), `cooldown` (429), `mqtt_offline` (503).
 * `POST /api/camera/capture`: Manually trigger a camera snapshot and enqueue it for AI analysis.
 * `GET /api/control/logs`: Get the most recent 10 relay actuation records.
 
