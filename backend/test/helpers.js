@@ -1,6 +1,9 @@
 // Must be loaded before any module from src/: no test may send a real Telegram message.
 process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.TELEGRAM_CHAT_ID = '1';
+// Node 20 sends test results over stdout, and other output in between can break them
+// ("Unable to deserialize cloned data"). Warnings and errors use stderr and stay visible.
+console.log = () => {};
 const axios = require('axios');
 const sent = [];
 axios.post = async (url, body) => { sent.push(body.text); return { data: {} }; };
