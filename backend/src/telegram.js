@@ -1,7 +1,12 @@
+const net = require('node:net');
 const axios = require('axios');
 require('dotenv').config();
 const { startCooldown } = require('./cooldown');
 const { requestPhoto } = require('./camera');
+
+// Node gives up on each address after 250 ms by default. Telegram can take about that long
+// to answer, so messages were sometimes lost.
+net.setDefaultAutoSelectFamilyAttemptTimeout(3000);
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;

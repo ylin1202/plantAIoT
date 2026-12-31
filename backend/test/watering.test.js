@@ -162,3 +162,7 @@ test('a photo command is logged as DISPATCHED, because the camera does not confi
   assert.deepEqual(f.published.map((m) => m.action), ['CAPTURE_PHOTO', 'CAPTURE_PHOTO']);
   assert.deepEqual(f.logs.map((l) => [l.action_type, l.status]), [['WEB_CAPTURE', 'DISPATCHED'], ['TELEGRAM_CAPTURE', 'DISPATCHED']]);
 });
+
+test('a slow connection to Telegram is not given up after 250 ms', () => {
+  assert.ok(require('node:net').getDefaultAutoSelectFamilyAttemptTimeout() >= 2000);
+});
