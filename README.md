@@ -2,6 +2,10 @@
 
 This project is a full-stack, Edge-to-Cloud AIoT plant monitoring platform. The system supports ESP32 edge hardware sensing and control (firmware provided; end-to-end validated via the headless simulation suite below), and ships with a complete headless simulation suite for testing without physical hardware. The architecture integrates EMQX MQTT for high-frequency telemetry transport, TimescaleDB as the time-series database, BullMQ for traffic-leveling queues, a dual-engine AI microservice (YOLOv8-cls / ONNX Runtime for visual pathology classification and XGBoost for physiological health regression), MinIO S3 object storage, a React real-time streaming dashboard, and a Telegram bot.
 
+![Dashboard with live sensor values, the soil moisture and temperature chart, and three photo diagnoses](docs/dashboard.png)
+
+*The dashboard running with simulated sensor data. The diagnoses are real results of model E on test photos from the [Indoor Plant Disease dataset](https://data.mendeley.com/datasets/7wbstnfpjy/2) by Nishad Mahmud and Md Saiful Islam (CC BY 4.0).*
+
 ## Highlights
 
 * Edge-to-Cloud AIoT Architecture
@@ -167,24 +171,28 @@ The AI service reports one of these results for each photo:
 
 `INSPECT_PLANT` asks a person to look at the plant. **A photo never starts the pump.**
 
-The confidence threshold and temperature are read from the ONNX metadata. The model in use has a threshold of 0.66 (see [Uncertain threshold](#uncertain-threshold)). Models without that metadata use a provisional, uncalibrated threshold of 0.60. The original 4-class model still works: `Diseased_or_Blight` and `Yellowing_or_Drying` are merged into `Unhealthy`.
+The confidence threshold and temperature are read from the ONNX metadata. The model in use (E) has a threshold of 0.62 (see [Uncertain threshold](#uncertain-threshold)). Models without that metadata use a provisional, uncalibrated threshold of 0.60. The original 4-class model still works: `Diseased_or_Blight` and `Yellowing_or_Drying` are merged into `Unhealthy`.
 
-**Training and evaluation**: [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) compares the original model with three retrained ones on PlantVillage and on real photos, and measures CPU latency. Run it in Colab with a T4 GPU; the steps and dataset licences are at the top of the notebook. A formal run stops twice before training so that you can check the plant-free photos and the most similar photos across splits. To test the finished models on your own photos later, without training again, use [`ml/evaluate_my_photos.ipynb`](ml/evaluate_my_photos.ipynb).
+**Training and evaluation**: [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) trains models B, C and D, compares them with the original model on PlantVillage and on real photos, and measures CPU latency. Run it in Colab with a T4 GPU; the steps and dataset licences are at the top of the notebook. A formal run stops twice before training so that you can check the plant-free photos and the most similar photos across splits. [`ml/plant_health_indoor_model_E.ipynb`](ml/plant_health_indoor_model_E.ipynb) then adds indoor plants (model E) and has no manual steps. To test the finished models on your own photos later, without training again, use [`ml/evaluate_my_photos.ipynb`](ml/evaluate_my_photos.ipynb).
 
 #### Results
 
-Macro F1 on the test split, which was evaluated once, using the whole image. Higher is better.
+Macro F1 on the test split, using the whole image. Higher is better.
 
-| Model | Real crop photos (PlantDoc, n=641) | 4 paired crops (n=320) | Indoor plants (n=758) |
-|---|---|---|---|
-| A: original model, not retrained | 0.465 | 0.538 | 0.326 |
-| B: PlantVillage only | 0.622 | 0.646 | 0.726 |
-| C: B + PlantDoc + plant-free scenes | 0.916 | 0.878 | 0.629 |
-| **D: same data as C, strong augmentation (in use)** | 0.925 | 0.873 | 0.610 |
+| Model | Real crop photos (PlantDoc, n=641) | 4 paired crops (n=320) | Indoor plants (n=190) | Indoor plants called `Background` |
+|---|---|---|---|---|
+| A: original model, not retrained | 0.465 | 0.538 | 0.416 | 127 of 190 |
+| B: PlantVillage only | 0.622 | 0.646 | 0.700 | 6 of 190 |
+| C: B + PlantDoc + plant-free scenes | 0.916 | 0.878 | 0.481 | 57 of 190 |
+| D: same data as C, strong augmentation | 0.925 | 0.873 | 0.564 | 56 of 190 |
+| **E: D + indoor plants (in use)** | 0.924 | 0.875 | 0.924 | 0 of 190 |
 
+* **E replaced D** because it passed both conditions, which were fixed before training and checked on validation photos only:
+  * Indoor macro F1 at least 0.05 higher, with a 95% interval above 0: it rose from 0.656 to 0.974 (+0.318, 95% interval +0.158 to +0.434).
+  * Macro F1 on real crop photos at most 0.02 lower: it fell from 0.944 to 0.931 (-0.013).
+* **On the test photos**, E gains 0.359 on indoor plants (95% interval +0.137 to +0.533). On crops, E and D are about equal (-0.001, -0.020 to +0.017).
 * **These scores do not use the Uncertain threshold**: every photo counts with its most likely class.
 * The paired crops are apple, grape, pepper and tomato, the only PlantDoc crops with both healthy and unhealthy photos. On the other crops, a model could score well by recognising the crop instead of its health.
-* D was chosen on validation photos, before the test. The test results were not used to change that choice.
 
 CPU latency on Google Colab with 2 CPU cores (Intel Xeon CPU @ 2.00GHz, 200 runs):
 
@@ -193,37 +201,34 @@ CPU latency on Google Colab with 2 CPU cores (Intel Xeon CPU @ 2.00GHz, 200 runs
 | Decoding, preprocessing and model | 22.6 ms | 47.7 ms |
 | Model only | 9.5 ms | 14.3 ms |
 
+This was measured for the earlier models. E has the same architecture and input size, but its latency was not measured separately.
+
 #### Uncertain threshold
 
-The notebook chose 0.34, which has no effect: with three classes, the highest probability is always at least 0.333. The threshold was chosen again with a target accuracy of 97%, as the lowest value that reaches it on the 522 real validation photos (PlantDoc and plant-free scenes):
+A photo is `Uncertain` when the highest probability is below 0.62. This is the lowest threshold with 97% accuracy on the real validation photos (crops, plant-free scenes and indoor plants).
 
-| Threshold | Reported as `Uncertain` | Accuracy of the rest |
+| Photos | Reported as `Uncertain` | Accuracy of the rest |
 |---|---|---|
-| 0.34 (before) | 0.0% (0 of 522) | 95.8% |
-| **0.66** | **4.0% (21 of 522)** | **97.0%** |
+| Validation: all real photos | 3.6% (23 of 632) | 97.0% |
+| Validation: crops | 4.3% (17 of 391) | 95.7% |
+| Validation: indoor plants | 3.6% (4 of 110) | 98.1% |
+| Test: crops | 7.0% (45 of 641) | 95.1% |
+| Test: indoor plants | 6.3% (12 of 190) | 95.5% |
 
-The 97% target was set after the test results were known, but the threshold itself uses validation photos only and the test was not run again. The validation photos contain no indoor plants, so neither number applies to them.
+#### How E was trained
 
-#### In progress: model E with indoor plants
-
-[`ml/plant_health_indoor_model_E.ipynb`](ml/plant_health_indoor_model_E.ipynb) trains one more model, E, to improve results on indoor plants. It uses the data, augmentation, starting weights, epochs and seed of D, plus photos from the Indoor Plant Disease dataset. **E is still being trained. D stays in use.**
+[`ml/plant_health_indoor_model_E.ipynb`](ml/plant_health_indoor_model_E.ipynb) contains the code and the results of the run. E uses the data, augmentation, starting weights, epochs and seed of D, plus photos from the Indoor Plant Disease dataset.
 
 * **Split**: 758 indoor photos are split into 458 for training, 110 for validation and 190 for testing. The split of all other datasets is unchanged. Each indoor training photo is used three times per epoch, about 10% of the training images.
 * **Same leaf, same split**: the dataset shows many leaves several times. A manual review of the photos joined the 485 original groups into 142, so that photos of the same leaf should not appear in both training and testing. Some leaves look nearly alike, so a few may have been missed.
-* **Rule for replacing D**, fixed before training and checked on validation photos only: indoor macro F1 must be at least 0.05 higher with a 95% interval above 0, and macro F1 on real crop photos may drop by at most 0.02.
-
-Limits of this experiment:
-
-* Indoor data was added after seeing the first test results.
-* The crop test photos will be used for the second time. The indoor test photos were also part of the first test of A to D.
-* The indoor data covers only three plants (money, snake and spider plant), as cut-out leaves on a plain background. It does not represent all potted plants.
 
 #### Limitations
 
-* **No indoor plants in the training data.** On indoor plants, D scores 0.61, below B at 0.73.
-* **D calls 30% of indoor plant photos `Background`** (230 of 758; B: 18 of 758). "No plant detected" can therefore appear when a plant is clearly in view.
-* **C and D are very close.** D is slightly better on all real crop photos, C on the paired crops and on indoor plants. The results do not show that strong augmentation clearly helps.
-* The model has not been tested on photos from the ESP32 camera.
+* **The indoor data covers only three plants** (money, snake and spider plant), as close-ups of single leaves on a clean background. The indoor score does not apply to other houseplants.
+* **Photos of whole potted plants and photos from the ESP32 camera have not been tested.**
+* **Indoor data was added after seeing the first test results**, which showed that D was weak on indoor plants.
+* **The crop test photos were used for the second time.** The indoor test photos were also part of the first test of A to D.
+* The indoor test is small: 190 photos from 45 leaf groups. E finds 97.5% of the unhealthy leaves, but calls 14.7% of the healthy ones `Unhealthy`.
 
 ### Physiological Data AI (XGBoost Regression Health Scoring Model)
 
@@ -249,8 +254,14 @@ Model files are ignored by Git, so a fresh clone does not contain them. Put both
 
 | File | How to get it |
 |---|---|
-| `ai-service/best.onnx` | Run [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) in Colab. A formal run saves it to `MyDrive/Plant_AIoT_Models/real_world_eval/run2/best.onnx` on your Google Drive; download it from there, then set the threshold with `python ml/set_confidence_threshold.py ai-service/best.onnx 0.66` (needs `onnx`). The notebook also needs the original `best.pt` for its baseline, which is not in this repository; ask the project owner for it. |
+| `ai-service/best.onnx` | Download it from the [release page](https://github.com/ylin1202/plantAIoT/releases/tag/photo-model-e) with the command below. To train it yourself instead, run [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) and then [`ml/plant_health_indoor_model_E.ipynb`](ml/plant_health_indoor_model_E.ipynb) in Colab, and rename `best_E.onnx` to `best.onnx`. The first notebook also needs the original `best.pt`, which is not public. |
 | `ai-service/tabular_health_scorer.joblib` | Run `python ml/train_health_scorer.py` from the project root. It needs `numpy pandas scikit-learn xgboost joblib`. |
+
+```bash
+curl -fL -o ai-service/best.onnx https://github.com/ylin1202/plantAIoT/releases/download/photo-model-e/best.onnx
+```
+
+The SHA-256 of the file is `0e8c50fe526ecddf359dbf9b715ca4dde2d2f54c75d294ab62505c9672d667d7`. Check it with `shasum -a 256 ai-service/best.onnx`. The release page lists the data sources and licences.
 
 Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, every health score is a fixed 3.5.
 
@@ -339,10 +350,11 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 │   └── package.json
 ├── ml/
 │   ├── plant_health_training.ipynb # Colab training & evaluation notebook
-│   ├── plant_health_indoor_model_E.ipynb # Colab notebook: adds indoor plants (model E)
+│   ├── plant_health_indoor_model_E.ipynb # Colab notebook: adds indoor plants (model E, in use)
 │   ├── evaluate_my_photos.ipynb    # Test finished models on your own photos
 │   ├── set_confidence_threshold.py # Changes the Uncertain threshold stored in best.onnx
 │   └── train_health_scorer.py    # Trains the XGBoost health scorer on synthetic data
+├── docs/dashboard.png            # Screenshot used in this README
 ├── .env.example                  # Example settings for Docker Compose (also in each service folder)
 ├── docker-compose.yml            # 8-container microservice orchestration file
 └── init.sql                      # TimescaleDB initialization DDL, continuous aggregates & retention policies
