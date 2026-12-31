@@ -26,31 +26,25 @@ A plant monitor that reads soil, temperature, light and water-tank sensors, wate
 Sensor readings and photos take separate paths. Only the soil moisture rule, the dashboard and Telegram can start the pump.
 
 ```mermaid
-flowchart LR
+flowchart TB
     esp["ESP32 sensors and pump<br/>(or simulator)"]
     cam["Camera<br/>(simulator)"]
-    emqx["EMQX<br/>MQTT broker"]
-    backend["Backend<br/>Node.js"]
-    bull["BullMQ queue<br/>in Redis"]
-    minio["MinIO<br/>photos"]
-    list["Photo queue<br/>in Redis"]
+    emqx["EMQX (MQTT)"]
+    store["MinIO photos +<br/>Redis photo queue"]
+    backend["Node.js backend<br/>BullMQ queue, watering rules"]
     worker["AI worker<br/>YOLOv8 + XGBoost"]
     db[("TimescaleDB")]
-    web["React dashboard"]
-    tg["Telegram"]
+    ui["React dashboard<br/>and Telegram"]
 
-    esp -->|readings| emqx -->|readings| backend
-    backend --> bull -->|up to 5 at a time| db
-    cam -->|photo| minio --> worker
-    cam -->|task| list --> worker
-    worker -->|diagnosis| db
-    worker -->|Redis Pub/Sub| backend
-    worker -->|photo report| tg
-    backend <-->|Socket.IO and REST| web
-    backend <-->|alerts and commands| tg
-    backend -->|pump and photo commands| emqx
-    emqx -->|pump| esp
+    esp <-->|"readings / pump"| emqx
+    emqx <-->|"readings / commands"| backend
     emqx -->|take photo| cam
+    cam -->|photo and task| store
+    store --> worker
+    backend -->|readings| db
+    worker -->|diagnosis| db
+    worker -->|results| ui
+    backend <-->|"live data / commands"| ui
 ```
 
 | Part | Built with |
