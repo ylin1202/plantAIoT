@@ -9,6 +9,9 @@ const BUCKET_NAME = 'plant-images';
 // Records saved by the previous 4-class model use the last two labels.
 const UNHEALTHY_LABELS = ['Unhealthy', 'Diseased_or_Blight', 'Yellowing_or_Drying'];
 
+// The camera always faces the plant, so Background means the photo itself needs checking.
+const DISPLAY_TEXT = { Background: 'No plant detected, please check the camera or retake' };
+
 const STATUS_STYLES = {
   healthy: { bg: 'rgba(34, 197, 94, 0.15)', border: 'rgba(34, 197, 94, 0.4)', color: '#4ade80', Icon: CheckCircle2 },
   unhealthy: { bg: 'rgba(239, 68, 68, 0.15)', border: 'rgba(239, 68, 68, 0.4)', color: '#fca5a5', Icon: AlertCircle },
@@ -186,7 +189,7 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
                   </div>
 
                   <div style={{ fontSize: '14px', color: '#f8fafc' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '6px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginTop: '6px' }}>
                       <span style={{ color: '#94a3b8', fontSize: '13px' }}>Diagnosis:</span>
                       <span style={{ 
                         display: 'inline-flex',
@@ -200,8 +203,8 @@ export default function AiVisionGallery({ deviceId = 'esp32_plant_01' }) {
                         fontSize: '12px', 
                         fontWeight: '600' 
                       }}>
-                        <StatusIcon size={12} />
-                        {diagResult}
+                        <StatusIcon size={12} style={{ flexShrink: 0 }} />
+                        {DISPLAY_TEXT[diagResult] || diagResult}
                       </span>
                     </div>
 

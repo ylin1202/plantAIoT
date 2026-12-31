@@ -64,6 +64,11 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(self.predict([0.05, 0.9, 0.05]), ('Healthy', 'NORMAL'))
         self.assertEqual(self.predict([0.9, 0.05, 0.05]), ('Background', 'NORMAL'))
 
+    def test_no_plant_never_waters_and_asks_to_check_the_camera(self):
+        self.assertEqual(self.predict([0.9, 0.05, 0.05], soil=5.0), ('Background', 'NORMAL'))
+        self.assertEqual(PlantAIEngine.DISPLAY_TEXT['Background'],
+                         'No plant detected, please check the camera or retake')
+
     def test_low_confidence_is_uncertain(self):
         self.assertEqual(self.predict([0.1, 0.4, 0.5]), ('Uncertain', 'NORMAL'))
 

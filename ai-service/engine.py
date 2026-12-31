@@ -23,6 +23,11 @@ class PlantAIEngine:
         'Yellowing_or_Drying': 'Unhealthy',
     }
 
+    # Text shown to people instead of the raw label. The stored label stays the same.
+    DISPLAY_TEXT = {
+        'Background': 'No plant detected, please check the camera or retake',
+    }
+
     # Provisional, NOT calibrated. ml/plant_health_training.ipynb writes calibrated
     # values into the ONNX metadata, which take precedence over these defaults.
     DEFAULT_CONF_THRESHOLD = 0.60

@@ -161,19 +161,55 @@ The AI service reports one of these results for each photo:
 |---|---|---|
 | `Healthy` | No visible symptoms | `NORMAL` |
 | `Unhealthy` | Visible symptoms; the cause is not identified | `INSPECT_PLANT` |
-| `Background` | No plant recognised | `NORMAL` |
+| `Background` | No plant recognised. The camera always faces the plant, so the dashboard and Telegram show "No plant detected, please check the camera or retake" in a neutral style | `NORMAL` |
 | `Uncertain` | Confidence is below the threshold | `NORMAL` |
 | `Unknown` | The model is missing or inference failed | `NORMAL` |
 
 `INSPECT_PLANT` asks a person to look at the plant. **A photo never starts the pump.**
 
-The confidence threshold and temperature are read from the ONNX metadata written by the training notebook. Models without that metadata use a provisional, uncalibrated threshold of 0.60. The original 4-class model still works: `Diseased_or_Blight` and `Yellowing_or_Drying` are merged into `Unhealthy`.
+The confidence threshold and temperature are read from the ONNX metadata. The model in use has a threshold of 0.66 (see [Uncertain threshold](#uncertain-threshold)). Models without that metadata use a provisional, uncalibrated threshold of 0.60. The original 4-class model still works: `Diseased_or_Blight` and `Yellowing_or_Drying` are merged into `Unhealthy`.
 
 **Training and evaluation**: [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) compares the original model with three retrained ones on PlantVillage and on real photos, and measures CPU latency. Run it in Colab with a T4 GPU; the steps and dataset licences are at the top of the notebook. A formal run stops twice before training so that you can check the plant-free photos and the most similar photos across splits. To test the finished models on your own photos later, without training again, use [`ml/evaluate_my_photos.ipynb`](ml/evaluate_my_photos.ipynb).
 
-**Results pending.** No formal run has been completed yet.
+#### Results
 
-**Known limitation**: the original model was trained on PlantVillage, whose leaves are photographed on plain backgrounds. It can label real potted plants as `Background` with high confidence.
+Macro F1 on the test split, which was evaluated once, using the whole image. Higher is better.
+
+| Model | Real crop photos (PlantDoc, n=641) | 4 paired crops (n=320) | Indoor plants (n=758) |
+|---|---|---|---|
+| A: original model, not retrained | 0.465 | 0.538 | 0.326 |
+| B: PlantVillage only | 0.622 | 0.646 | 0.726 |
+| C: B + PlantDoc + plant-free scenes | 0.916 | 0.878 | 0.629 |
+| **D: same data as C, strong augmentation (in use)** | 0.925 | 0.873 | 0.610 |
+
+* **These scores do not use the Uncertain threshold**: every photo counts with its most likely class.
+* The paired crops are apple, grape, pepper and tomato, the only PlantDoc crops with both healthy and unhealthy photos. On the other crops, a model could score well by recognising the crop instead of its health.
+* D was chosen on validation photos, before the test. The test results were not used to change that choice.
+
+CPU latency on Google Colab with 2 CPU cores (Intel Xeon CPU @ 2.00GHz, 200 runs):
+
+| | p50 | p95 |
+|---|---|---|
+| Decoding, preprocessing and model | 22.6 ms | 47.7 ms |
+| Model only | 9.5 ms | 14.3 ms |
+
+#### Uncertain threshold
+
+The notebook chose 0.34, which has no effect: with three classes, the highest probability is always at least 0.333. The threshold was chosen again with a target accuracy of 97%, as the lowest value that reaches it on the 522 real validation photos (PlantDoc and plant-free scenes):
+
+| Threshold | Reported as `Uncertain` | Accuracy of the rest |
+|---|---|---|
+| 0.34 (before) | 0.0% (0 of 522) | 95.8% |
+| **0.66** | **4.0% (21 of 522)** | **97.0%** |
+
+The 97% target was set after the test results were known, but the threshold itself uses validation photos only and the test was not run again. The validation photos contain no indoor plants, so neither number applies to them.
+
+#### Limitations
+
+* **No indoor plants in the training data.** On indoor plants, D scores 0.61, below B at 0.73.
+* **D calls 30% of indoor plant photos `Background`** (230 of 758; B: 18 of 758). "No plant detected" can therefore appear when a plant is clearly in view.
+* **C and D are very close.** D is slightly better on all real crop photos, C on the paired crops and on indoor plants. The results do not show that strong augmentation clearly helps.
+* The model has not been tested on photos from the ESP32 camera.
 
 ### Physiological Data AI (XGBoost Regression Health Scoring Model)
 
@@ -199,7 +235,7 @@ Model files are ignored by Git, so a fresh clone does not contain them. Put both
 
 | File | How to get it |
 |---|---|
-| `ai-service/best.onnx` | Run [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) in Colab. A formal run saves it to `MyDrive/Plant_AIoT_Models/real_world_eval/run2/best.onnx` on your Google Drive; download it from there. The notebook also needs the original `best.pt` for its baseline, which is not in this repository; ask the project owner for it. |
+| `ai-service/best.onnx` | Run [`ml/plant_health_training.ipynb`](ml/plant_health_training.ipynb) in Colab. A formal run saves it to `MyDrive/Plant_AIoT_Models/real_world_eval/run2/best.onnx` on your Google Drive; download it from there, then set the threshold with `python ml/set_confidence_threshold.py ai-service/best.onnx 0.66` (needs `onnx`). The notebook also needs the original `best.pt` for its baseline, which is not in this repository; ask the project owner for it. |
 | `ai-service/tabular_health_scorer.joblib` | Run `python ml/train_health_scorer.py` from the project root. It needs `numpy pandas scikit-learn xgboost joblib`. |
 
 Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, every health score is a fixed 3.5.
@@ -280,6 +316,7 @@ Without `best.onnx`, every photo diagnosis is `Unknown`. Without the scorer, eve
 ├── ml/
 │   ├── plant_health_training.ipynb # Colab training & evaluation notebook
 │   ├── evaluate_my_photos.ipynb    # Test finished models on your own photos
+│   ├── set_confidence_threshold.py # Changes the Uncertain threshold stored in best.onnx
 │   └── train_health_scorer.py    # Trains the XGBoost health scorer on synthetic data
 ├── .env.example                  # Example settings for Docker Compose (also in each service folder)
 ├── docker-compose.yml            # 8-container microservice orchestration file

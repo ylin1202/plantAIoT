@@ -181,11 +181,12 @@ class PlantAIWorker:
 
             # Dispatch automated alert report via Telegram
             status_emoji = {"Healthy": "🟢", "Unhealthy": "⚠️"}.get(res["diagnosis"], "❔")
+            diagnosis_text = PlantAIEngine.DISPLAY_TEXT.get(res["diagnosis"], res["diagnosis"])
             caption = (
                 f"🌿 *【AIoT Multimodal Dual-Engine Diagnostic Report】*\n"
                 f"───────────────────\n"
                 f"📡 Device ID: `{device_id}`\n"
-                f"{status_emoji} Visual Diagnosis: *{res['diagnosis']}*\n"
+                f"{status_emoji} Visual Diagnosis: *{diagnosis_text}*\n"
                 f"📊 Health Score: *{res['health_score']} / 5.0*\n"
                 f"💧 Soil Moisture: `{soil}%` | 🌡️ Temp: `{temp}°C`\n"
                 f"🚨 Action Required: *{res['action_required']}*\n"
